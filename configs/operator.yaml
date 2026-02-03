@@ -1,0 +1,52 @@
+# configs/operator.yaml
+# Operator 负责将 CRD（GatewayRoute/RateLimitPolicy/QuotaPolicy/APIKey）同步到
+# MySQL/Redis（构建 snapshot 并触发发布通知），实现“声明式平台化”。
+
+manager:
+  metrics_addr: ":8082"
+  health_probe_addr: ":8083"
+  leader_election: true
+  leader_election_id: "gateway-platform-operator"
+  log_level: "info"
+
+kubernetes:
+  namespace: "gateway-system"     # operator 工作命名空间
+  watch_namespaces:
+    - "gateway-system"
+    - "default"                   # 可选：跨命名空间 watch
+
+sync:
+  mode: "mysql_redis"             # mysql_redis / redis_only / mysql_only
+  publish_on_change: true
+  # 防抖：CRD 连续变更合并发布
+  debounce_ms: 1000
+
+mysql:
+  dsn: "${OPERATOR_MYSQL_DSN}"
+  max_open_conns: 30
+  max_idle_conns: 15
+  conn_max_lifetime_ms: 600000
+  conn_max_idle_time_ms: 300000
+
+redis:
+  addr: "${OPERATOR_REDIS_ADDR}"
+  username: ""
+  password: "${OPERATOR_REDIS_PASSWORD}"
+  db: 0
+  dial_timeout_ms: 500
+  read_timeout_ms: 500
+  write_timeout_ms: 500
+  pool_size: 30
+
+publish:
+  notify:
+    mode: "pubsub"
+    channel: "policy:version"
+  snapshot:
+    key_prefix: "policy:snapshot:"
+    compression: "none"
+    write_snapshot_to_redis: true
+  validation:
+    strict: true
+    # 防误杀：如果 snapshot 校验失败，operator 不发布并记录事件
+    fail_publish_on_error: true

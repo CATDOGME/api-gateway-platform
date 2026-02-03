@@ -1,0 +1,27 @@
+{
+  "version": "v0",
+  "generated_at_ms": 0,
+  "tenants": [
+    {
+      "tenant_id": "t-demo",
+      "routes": [
+        {
+          "route_id": "r-echo",
+          "match": { "type": "prefix", "value": "/" },
+          "upstreams": [
+            { "id": "u-1", "url": "http://127.0.0.1:18080" }
+          ]
+        }
+      ],
+      "keys": [
+        {
+          "api_key": "test",
+          "enabled": true,
+          "qps": 100,
+          "burst": 200,
+          "daily_quota": 100000
+        }
+      ]
+    }
+  ]
+}

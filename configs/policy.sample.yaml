@@ -1,0 +1,98 @@
+# configs/policy.sample.yaml
+# 说明：
+# - C档最终运行时：Admin/Operator 将 DB/CRD 转换为 policy snapshot 并发布。
+# - 该文件用于：
+#   1) 本地初始化数据（seed）
+#   2) 单机快速跑通（不接 admin/DB 时作为静态策略）
+
+meta:
+  version: 1
+  updated_at: "2026-01-07T00:00:00Z"
+
+defaults:
+  ratelimit:
+    qps: 100
+    burst: 200
+  quota:
+    daily: 100000
+  timeout_ms: 2500
+  feature_flags:
+    enable_openapi_validate: false
+
+tenants:
+  - tenant_id: 1
+    name: "platform"
+  - tenant_id: 2
+    name: "team-a"
+
+api_keys:
+  - key_id: 101
+    tenant_id: 1
+    key: "dev-key-123"
+    status: "active"          # active/disabled/expired
+    expires_at: "2030-01-01T00:00:00Z"
+  - key_id: 201
+    tenant_id: 2
+    key: "team-a-key"
+    status: "active"
+    expires_at: "2030-01-01T00:00:00Z"
+
+routes:
+  - route_id: 1001
+    method: "GET"
+    path: "/api/v1/items"
+    upstream:
+      url: "http://upstream.default.svc.cluster.local"
+    policies:
+      ratelimit:
+        qps: 200
+        burst: 400
+      quota:
+        daily: 200000
+      timeout_ms: 2000
+      feature_flags:
+        enable_openapi_validate: false
+
+  - route_id: 1002
+    method: "POST"
+    path: "/api/v1/items"
+    upstream:
+      url: "http://upstream.default.svc.cluster.local"
+    policies:
+      ratelimit:
+        qps: 50
+        burst: 100
+      quota:
+        daily: 20000
+      timeout_ms: 2500
+
+  - route_id: 2001
+    method: "GET"
+    path: "/api/v1/orders"
+    upstream:
+      url: "http://orders.default.svc.cluster.local"
+    policies:
+      ratelimit:
+        qps: 100
+        burst: 200
+      quota:
+        daily: 100000
+      timeout_ms: 2500
+      # 灰度：10% 流量走 canary upstream（示例：需要 policy/canary 支持）
+      canary:
+        enabled: true
+        percent: 10
+        strategy: "hash_by_key"     # hash_by_key/header/tenant
+        canary_upstream_url: "http://orders-canary.default.svc.cluster.local"
+
+acl:
+  - key_id: 101
+    allow_routes: [1001, 1002, 2001]
+  - key_id: 201
+    allow_routes: [1001, 2001]
+
+feature_flags:
+  # 全局开关示例（可被 tenant/route 覆盖）
+  global:
+    enable_openapi_validate: false
+    enable_debug_headers: false

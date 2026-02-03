@@ -1,0 +1,180 @@
+# configs/gateway.yaml
+# 网关数据面：高并发入口（鉴权/ACL/限流/配额/灰度/转发/审计/指标）
+server:
+  addr: ":8080"
+  # 避免慢连接/大 header 拖死 goroutine
+  read_header_timeout_ms: 2000
+  read_timeout_ms: 0
+  write_timeout_ms: 0
+  idle_timeout_ms: 60000
+
+shutdown:
+  grace_period_ms: 15000
+
+logging:
+  level: "info"      # debug/info/warn/error
+  format: "json"     # json/console
+  enable_access_log: true
+  # 访问日志脱敏：避免泄漏 apikey/jwt
+  sanitize:
+    enabled: true
+    mask_char: "*"
+    keep_last: 4
+
+observability:
+  metrics:
+    enabled: true
+    path: "/metrics"
+    allow_cidrs:
+      - "127.0.0.1/32"
+      - "10.0.0.0/8"
+  pprof:
+    enabled: true
+    path_prefix: "/debug/pprof"
+    allow_cidrs:
+      - "127.0.0.1/32"
+      - "10.0.0.0/8"
+
+mysql:
+  # 建议用 Secret 注入：${GATEWAY_MYSQL_DSN}
+  dsn: "${GATEWAY_MYSQL_DSN}"
+  max_open_conns: 80
+  max_idle_conns: 40
+  conn_max_lifetime_ms: 600000
+  conn_max_idle_time_ms: 300000
+
+redis:
+  addr: "${GATEWAY_REDIS_ADDR}"     # 例如 127.0.0.1:6379
+  username: ""
+  password: "${GATEWAY_REDIS_PASSWORD}"
+  db: 0
+  dial_timeout_ms: 500
+  read_timeout_ms: 500
+  write_timeout_ms: 500
+  pool_size: 100
+
+gateway:
+  headers:
+    request_id:
+      header: "X-Request-Id"
+      generate_if_missing: true
+    api_key:
+      header: "X-Api-Key"
+    tenant:
+      header: "X-Tenant-Id"     # 可选：用于多租户路由/灰度（无则从 key meta 得到）
+    canary:
+      header: "X-Canary"        # 可选：强制灰度标签（用于测试）
+
+  cors:
+    enabled: false
+    allow_origins: ["*"]
+    allow_methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"]
+    allow_headers: ["Content-Type", "Authorization", "X-Request-Id", "X-Api-Key", "X-Tenant-Id", "X-Canary"]
+
+  limits:
+    body_max_bytes: 1048576
+    timeout_ms: 3000
+    # 依赖故障策略：fail_close 更安全；fail_open 更可用
+    dependency_failure_mode: "fail_close"
+    # 过载保护（可选）：in-flight 上限，超过直接 503
+    overload:
+      enabled: true
+      max_in_flight: 2000
+
+  proxy:
+    upstream_timeout_ms: 2500
+    # 是否把上游错误响应体透传（生产谨慎）
+    pass_through_upstream_error_body: false
+    transport:
+      max_idle_conns: 4096
+      max_idle_conns_per_host: 256
+      idle_conn_timeout_ms: 90000
+      tls_handshake_timeout_ms: 3000
+      expect_continue_timeout_ms: 1000
+    retry:
+      enabled: false
+      max_attempts: 2
+      backoff_ms: 50
+
+  # 策略快照：平台化核心（版本化、热更新）
+  policy:
+    # 启动时加载快照来源：redis 优先（更快），没有则 mysql
+    bootstrap_from: "redis"           # redis/mysql
+    notify:
+      # 版本通知：pubsub/stream
+      mode: "pubsub"
+      channel: "policy:version"
+    snapshot:
+      key_prefix: "policy:snapshot:"
+      # 快照压缩（可选）：gzip/none
+      compression: "none"
+    local_cache:
+      # 网关本地缓存 TTL：apikey meta / acl / route lookup 等
+      ttl_ms: 30000
+
+  # 认证与授权
+  auth:
+    api_key:
+      enabled: true
+      # key meta 缓存
+      cache_ttl_ms: 60000
+      # 回源超时（避免 DB 卡死）
+      db_timeout_ms: 300
+    jwt:
+      enabled: false
+      issuer: ""
+      jwks_url: ""
+  acl:
+    enabled: true
+    cache_ttl_ms: 60000
+
+  # 灰度与特性开关（C档）
+  feature_flags:
+    enabled: true
+    # 默认灰度策略：hash_by_key / header / tenant 等
+    default_canary_mode: "hash_by_key"
+
+  # 分布式限流：token bucket（Redis Lua）
+  ratelimit:
+    enabled: true
+    default_qps: 100
+    default_burst: 200
+    key_prefix: "rate:"
+    state_ttl_ms: 60000
+    # Redis 故障时是否降级放行（依赖 failure_mode 统一处理也可）
+    degrade_on_redis_error: false
+
+  # 配额：窗口计数（Redis Lua）
+  quota:
+    enabled: true
+    default_daily: 100000
+    window: "daily"          # daily/hourly
+    key_prefix: "quota:"
+    degrade_on_redis_error: false
+
+  # 审计：异步写入 Stream（不阻塞主链路）
+  audit:
+    enabled: true
+    stream:
+      enabled: true
+      stream_key: "audit:stream"
+      maxlen_approx: 200000
+      # enqueue 失败策略：drop(推荐) / retry-block(不推荐，可能阻塞)
+      on_enqueue_fail: "drop"
+
+  # 契约治理（可选）：OpenAPI 校验灰度开启
+  openapi:
+    enabled: false
+    spec_path: "/etc/gateway/openapi.yaml"
+    validate_request: false
+    validate_response: false
+    sample_rate: 0.01        # 仅抽样校验，避免性能损耗
+
+  gateway:
+    dev_routes:
+      - method: "GET"
+        path: "/xyz"
+        upstream: "http://127.0.0.1:19090"
+      - method: "GET"
+        path: "/abc"
+        upstream: "http://127.0.0.1:18080"

@@ -1,0 +1,88 @@
+# configs/admin.yaml
+# 管理面：租户/key/路由/策略 CRUD + 发布/回滚（生成 snapshot + 通知网关）
+server:
+  addr: ":8081"
+  read_header_timeout_ms: 2000
+  idle_timeout_ms: 60000
+
+shutdown:
+  grace_period_ms: 15000
+
+logging:
+  level: "info"
+  format: "json"
+  enable_access_log: true
+  sanitize:
+    enabled: true
+    mask_char: "*"
+    keep_last: 4
+
+observability:
+  metrics:
+    enabled: true
+    path: "/metrics"
+    allow_cidrs:
+      - "127.0.0.1/32"
+      - "10.0.0.0/8"
+  pprof:
+    enabled: false
+    path_prefix: "/debug/pprof"
+    allow_cidrs:
+      - "127.0.0.1/32"
+
+mysql:
+  dsn: "${ADMIN_MYSQL_DSN}"
+  max_open_conns: 50
+  max_idle_conns: 25
+  conn_max_lifetime_ms: 600000
+  conn_max_idle_time_ms: 300000
+
+redis:
+  addr: "${ADMIN_REDIS_ADDR}"
+  username: "${ADMIN_REDIS_USERNAME}"
+  password: "${ADMIN_REDIS_PASSWORD}"
+  db: 0
+  dial_timeout_ms: 500
+  read_timeout_ms: 500
+  write_timeout_ms: 500
+  pool_size: 50
+
+admin:
+  # 管理面认证（建议 JWT + RBAC）
+  auth:
+    type: "jwt"   # basic/jwt
+    basic:
+      username: "admin"
+      password: "${ADMIN_BASIC_PASSWORD}"
+    jwt:
+      issuer: "gateway-admin"
+      # HMAC：直接从 env 注入；生产可换成 RSA/JWKS
+      hmac_secret: "${ADMIN_JWT_HMAC_SECRET}"
+      token_ttl_ms: 3600000
+      # RBAC 控制开关
+      rbac_enabled: true
+
+  # 发布机制：构建 snapshot、写入 Redis、通知网关
+  publish:
+    notify:
+      mode: "pubsub"          # pubsub/stream
+      channel: "policy:version"
+      stream_key: "policy:version:stream"
+    snapshot:
+      key_prefix: "policy:snapshot:"
+      compression: "none"
+      # 发布快照写入 redis（网关启动/热更都优先从 redis 拉）
+      write_snapshot_to_redis: true
+      # 发布快照前做强校验（防误杀）
+      strict_validate: true
+    versioning:
+      # 版本生成方式：db_auto_inc / time_ms / snowflake（实现任选）
+      mode: "time_ms"
+      # 回滚保留多少个历史版本（管理面策略）
+      keep_history: 50
+
+  # OpenAPI/契约治理（可选）
+  openapi:
+    enabled: false
+    spec_path: "./api/openapi.yaml"
+    compat_check_enabled: false

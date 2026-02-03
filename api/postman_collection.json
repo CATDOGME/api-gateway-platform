@@ -1,0 +1,63 @@
+{
+  "info": {
+    "name": "api-gateway-platform",
+    "_postman_id": "9f5b3a4a-5a5a-4e8a-9f8e-000000000001",
+    "description": "Gateway data-plane basic endpoints and proxy entry.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    { "key": "baseUrl", "value": "http://127.0.0.1:8080" },
+    { "key": "apiKey", "value": "test" }
+  ],
+  "item": [
+    {
+      "name": "Healthz",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": { "raw": "{{baseUrl}}/healthz", "host": ["{{baseUrl}}"], "path": ["healthz"] }
+      }
+    },
+    {
+      "name": "Readyz",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": { "raw": "{{baseUrl}}/readyz", "host": ["{{baseUrl}}"], "path": ["readyz"] }
+      }
+    },
+    {
+      "name": "Metrics",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": { "raw": "{{baseUrl}}/metrics", "host": ["{{baseUrl}}"], "path": ["metrics"] }
+      }
+    },
+    {
+      "name": "Proxy GET",
+      "request": {
+        "method": "GET",
+        "header": [
+          { "key": "X-Api-Key", "value": "{{apiKey}}" }
+        ],
+        "url": { "raw": "{{baseUrl}}/proxy/xyz", "host": ["{{baseUrl}}"], "path": ["proxy", "xyz"] }
+      }
+    },
+    {
+      "name": "Proxy POST (JSON)",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "X-Api-Key", "value": "{{apiKey}}" },
+          { "key": "Content-Type", "value": "application/json" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"hello\": \"world\"\n}\n"
+        },
+        "url": { "raw": "{{baseUrl}}/proxy/echo", "host": ["{{baseUrl}}"], "path": ["proxy", "echo"] }
+      }
+    }
+  ]
+}

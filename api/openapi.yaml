@@ -1,0 +1,218 @@
+openapi: 3.0.3
+info:
+  title: api-gateway-platform
+  version: 0.1.0
+  description: |
+    API Gateway / Auth / Quota platform (Gateway data plane).
+    This spec currently covers gateway built-in endpoints and proxy entry.
+servers:
+  - url: http://127.0.0.1:8080
+    description: local
+
+tags:
+  - name: gateway
+    description: Gateway built-in endpoints
+  - name: proxy
+    description: Proxy entry
+
+paths:
+  /healthz:
+    get:
+      tags: [gateway]
+      summary: Liveness probe
+      description: Process liveness. Should return 200 when process is alive.
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthzResponse"
+
+  /readyz:
+    get:
+      tags: [gateway]
+      summary: Readiness probe
+      description: Dependency readiness (mysql/redis etc). When not configured, may return ok in dev.
+      responses:
+        "200":
+          description: Ready
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReadyzResponse"
+        "503":
+          description: Not ready
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReadyzResponse"
+
+  /metrics:
+    get:
+      tags: [gateway]
+      summary: Prometheus metrics
+      description: Prometheus metrics endpoint (may be protected by allowlist in production).
+      responses:
+        "200":
+          description: Prometheus text format
+          content:
+            text/plain:
+              schema:
+                type: string
+        "403":
+          description: Forbidden by allowlist
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+
+  /proxy/{proxyPath}:
+    parameters:
+      - name: proxyPath
+        in: path
+        required: true
+        description: |
+          Catch-all path segment. Actual upstream request path is derived by stripping '/proxy'.
+          Example:
+            GET /proxy/abc -> upstream path '/abc'
+        schema:
+          type: string
+    get:
+      tags: [proxy]
+      summary: Proxy entry (GET)
+      security:
+        - ApiKeyAuth: []
+      responses:
+        "200":
+          description: Upstream response (pass-through)
+          content:
+            "*/*":
+              schema:
+                type: string
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "403":
+          description: Forbidden (ACL)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "429":
+          description: Rate limited / quota exceeded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "502":
+          description: Bad gateway (upstream error)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+    post:
+      tags: [proxy]
+      summary: Proxy entry (POST)
+      security:
+        - ApiKeyAuth: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+          text/plain:
+            schema:
+              type: string
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        "200":
+          description: Upstream response (pass-through)
+          content:
+            "*/*":
+              schema:
+                type: string
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "403":
+          description: Forbidden (ACL)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "429":
+          description: Rate limited / quota exceeded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "502":
+          description: Bad gateway (upstream error)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+
+components:
+  securitySchemes:
+    ApiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-Api-Key
+
+  schemas:
+    HealthzResponse:
+      type: object
+      properties:
+        ok:
+          type: boolean
+          example: true
+      required: [ok]
+
+    ReadyzResponse:
+      type: object
+      properties:
+        ok:
+          type: boolean
+          example: true
+        checks:
+          type: object
+          additionalProperties:
+            type: string
+          example:
+            mysql: ok
+            redis: ok
+      required: [ok]
+
+    ErrorEnvelope:
+      type: object
+      properties:
+        error:
+          $ref: "#/components/schemas/AppError"
+      required: [error]
+
+    AppError:
+      type: object
+      properties:
+        code:
+          type: integer
+          example: 10005
+        message:
+          type: string
+          example: unauthorized
+        detail:
+          description: optional detail payload
+          nullable: true
+      required: [code, message]

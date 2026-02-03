@@ -1,0 +1,59 @@
+# configs/worker.yaml
+# 审计 worker：消费 Redis Stream → 批量写 MySQL，支持 pending claim 与 DLQ
+shutdown:
+  grace_period_ms: 15000
+
+logging:
+  level: "info"
+  format: "json"
+
+observability:
+  metrics:
+    enabled: true
+    addr: ":9090"
+    path: "/metrics"
+    allow_cidrs:
+      - "127.0.0.1/32"
+      - "10.0.0.0/8"
+
+mysql:
+  dsn: "${WORKER_MYSQL_DSN}"
+  max_open_conns: 80
+  max_idle_conns: 40
+  conn_max_lifetime_ms: 600000
+  conn_max_idle_time_ms: 300000
+
+redis:
+  addr: "${WORKER_REDIS_ADDR}"
+  username: ""
+  password: "${WORKER_REDIS_PASSWORD}"
+  db: 0
+  dial_timeout_ms: 500
+  read_timeout_ms: 500
+  write_timeout_ms: 500
+  pool_size: 100
+
+audit_worker:
+  stream:
+    stream_key: "audit:stream"
+    group: "audit-group"
+    consumer: "${AUDIT_CONSUMER_NAME}"   # 例如 worker-1
+    block_ms: 2000
+    count: 200
+
+    # pending 处理：claim 超过 idle 的消息
+    claim_idle_ms: 30000
+    claim_batch: 100
+
+    # DLQ（死信）：超过最大重试后写入另一个 stream
+    dlq:
+      enabled: true
+      stream_key: "audit:dlq"
+      max_retries: 5
+
+  writer:
+    batch_size: 500
+    flush_interval_ms: 1000
+    table_strategy: "daily"   # daily/single
+    # 写库失败退避
+    backoff_ms: 200
