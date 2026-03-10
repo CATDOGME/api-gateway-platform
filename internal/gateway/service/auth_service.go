@@ -2,86 +2,188 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
-	"time"
+	"net"
+	"net/http"
+	"strings"
+
+	"api-gateway-platform/internal/cache"
+	"api-gateway-platform/internal/repo"
+
+	"go.uber.org/zap"
 )
 
-// AuthResult：鉴权结果（最小字段集）。
-type AuthResult struct {
-	TenantID int64
-	KeyID    int64
-	Status   string // active/revoked/disabled
-	Name     string
+type APIKeyAuthMeta struct {
+	KeyID      int64           `json:"key_id"`
+	TenantID   int64           `json:"tenant_id"`
+	Name       string          `json:"name"`
+	Status     string          `json:"status"`
+	KeyPrefix  string          `json:"key_prefix,omitempty"`
+	HashAlgo   string          `json:"hash_algo,omitempty"`
+	MetaJSON   json.RawMessage `json:"meta_json,omitempty"`
+	ScopesJSON json.RawMessage `json:"scopes_json,omitempty"`
+	ExpiresAt  any             `json:"expires_at,omitempty"`
+	RevokedAt  any             `json:"revoked_at,omitempty"`
+	LastUsedAt any             `json:"last_used_at,omitempty"`
+	UpdatedAt  any             `json:"updated_at,omitempty"`
 }
 
-// AuthService：网关鉴权（apikey / jwt 等）
-type AuthService interface {
-	Authenticate(ctx context.Context, apiKey string) (*AuthResult, error)
+type AuthService struct {
+	keys    repo.KeyRepository
+	tenants repo.TenantRepository
+	keyc    *cache.APIKeyCache
+	lg      *zap.Logger
 }
 
-// APIKeyLoader：回源加载 key 元信息（MySQL）。
-// 后续由 repo 实现，不改接口。
-type APIKeyLoader interface {
-	LoadByRawKey(ctx context.Context, rawAPIKey string) (*AuthResult, error)
-}
-
-// APIKeyCache：缓存接口（避免硬依赖 internal/cache；后续可用适配器包一层）。
-type APIKeyCache interface {
-	Get(ctx context.Context, apiKey string) (*AuthResult, error)
-	Set(ctx context.Context, apiKey string, res *AuthResult, ttl time.Duration) error
-}
-
-type APIKeyAuthService struct {
-	cache   APIKeyCache
-	loader  APIKeyLoader
-	ttl     time.Duration
-	timeout time.Duration
-}
-
-func NewAPIKeyAuthService(cache APIKeyCache, loader APIKeyLoader, cacheTTL, dbTimeout time.Duration) *APIKeyAuthService {
-	if cacheTTL <= 0 {
-		cacheTTL = 60 * time.Second
-	}
-	if dbTimeout <= 0 {
-		dbTimeout = 300 * time.Millisecond
-	}
-	return &APIKeyAuthService{
-		cache:   cache,
-		loader:  loader,
-		ttl:     cacheTTL,
-		timeout: dbTimeout,
+func NewAuthService(
+	keys repo.KeyRepository,
+	tenants repo.TenantRepository,
+	keyCache *cache.APIKeyCache,
+	lg *zap.Logger,
+) *AuthService {
+	return &AuthService{
+		keys:    keys,
+		tenants: tenants,
+		keyc:    keyCache,
+		lg:      loggerOrNop(lg),
 	}
 }
 
-func (s *APIKeyAuthService) Authenticate(ctx context.Context, apiKey string) (*AuthResult, error) {
+// Authenticate implements middleware.APIKeyAuthService.
+func (s *AuthService) Authenticate(ctx context.Context, apiKey string) (any, int64, error) {
+	if s == nil || s.keys == nil || s.tenants == nil {
+		return nil, 0, newSvcError(http.StatusServiceUnavailable, "auth_unavailable", "auth dependency unavailable", nil)
+	}
+
+	apiKey = strings.TrimSpace(apiKey)
 	if apiKey == "" {
-		return nil, errors.New("empty apikey")
+		return nil, 0, newSvcError(http.StatusUnauthorized, "unauthorized", "missing api key", nil)
 	}
 
-	// 1) cache
-	if s.cache != nil {
-		if v, err := s.cache.Get(ctx, apiKey); err == nil && v != nil {
-			return v, nil
+	keyHash := sha256Hex(apiKey)
+
+	// 1) cache-first
+	if s.keyc != nil {
+		cm, err := s.keyc.GetByHash(ctx, keyHash)
+		if err == nil && cm != nil {
+			switch strings.ToLower(strings.TrimSpace(cm.Status)) {
+			case string(repo.KeyStatusDisabled):
+				return nil, 0, newSvcError(http.StatusForbidden, "forbidden", "api key disabled", nil)
+			case string(repo.KeyStatusRevoked):
+				return nil, 0, newSvcError(http.StatusUnauthorized, "unauthorized", "api key revoked", nil)
+			case string(repo.KeyStatusActive):
+				// 继续判断过期 / tenant
+			default:
+				return nil, 0, newSvcError(http.StatusUnauthorized, "unauthorized", "invalid api key status", nil)
+			}
+
+			if cm.RevokedAt != nil {
+				return nil, 0, newSvcError(http.StatusUnauthorized, "unauthorized", "api key revoked", nil)
+			}
+			if cm.ExpiresAt != nil && cm.ExpiresAt.UTC().Before(nowUTC()) {
+				return nil, 0, newSvcError(http.StatusUnauthorized, "unauthorized", "api key expired", nil)
+			}
+
+			t, err := s.tenants.GetByID(ctx, cm.TenantID)
+			if err != nil {
+				if errors.Is(err, repo.ErrNotFound) {
+					return nil, 0, newSvcError(http.StatusForbidden, "forbidden", "tenant not found", err)
+				}
+				return nil, 0, newSvcError(http.StatusServiceUnavailable, "auth_unavailable", "tenant lookup failed", err)
+			}
+			if t == nil || !t.Enabled {
+				return nil, 0, newSvcError(http.StatusForbidden, "forbidden", "tenant disabled", nil)
+			}
+
+			meta := &APIKeyAuthMeta{
+				KeyID:      cm.KeyID,
+				TenantID:   cm.TenantID,
+				Name:       cm.Name,
+				Status:     cm.Status,
+				KeyPrefix:  cm.KeyPrefix,
+				HashAlgo:   cm.HashAlgo,
+				MetaJSON:   cm.MetaJSON,
+				ScopesJSON: cm.ScopesJSON,
+				ExpiresAt:  cm.ExpiresAt,
+				RevokedAt:  cm.RevokedAt,
+				LastUsedAt: cm.LastUsedAt,
+				UpdatedAt:  cm.UpdatedAt,
+			}
+			bestEffortTouchLastUsed(s.keys, cm.KeyID, nowUTC(), net.IP(nil), s.lg)
+			return meta, cm.TenantID, nil
 		}
 	}
 
-	// 2) load from DB
-	if s.loader == nil {
-		return nil, errors.New("apikey loader not configured")
-	}
-
-	// v0：不强制 ctx timeout（你后续可以在这里用 context.WithTimeout）
-	res, err := s.loader.LoadByRawKey(ctx, apiKey)
+	// 2) repo fallback
+	k, err := s.keys.GetByHash(ctx, keyHash)
 	if err != nil {
-		return nil, err
-	}
-	if res == nil {
-		return nil, errors.New("not found")
+		if errors.Is(err, repo.ErrNotFound) {
+			return nil, 0, newSvcError(http.StatusUnauthorized, "unauthorized", "invalid api key", err)
+		}
+		return nil, 0, newSvcError(http.StatusServiceUnavailable, "auth_unavailable", "auth lookup failed", err)
 	}
 
-	// 3) fill cache
-	if s.cache != nil {
-		_ = s.cache.Set(ctx, apiKey, res, s.ttl)
+	switch k.Status {
+	case repo.KeyStatusActive:
+	case repo.KeyStatusDisabled:
+		return nil, 0, newSvcError(http.StatusForbidden, "forbidden", "api key disabled", nil)
+	case repo.KeyStatusRevoked:
+		return nil, 0, newSvcError(http.StatusUnauthorized, "unauthorized", "api key revoked", nil)
+	default:
+		return nil, 0, newSvcError(http.StatusUnauthorized, "unauthorized", "invalid api key status", nil)
 	}
-	return res, nil
+
+	if k.RevokedAt != nil {
+		return nil, 0, newSvcError(http.StatusUnauthorized, "unauthorized", "api key revoked", nil)
+	}
+	if k.ExpiresAt != nil && k.ExpiresAt.UTC().Before(nowUTC()) {
+		return nil, 0, newSvcError(http.StatusUnauthorized, "unauthorized", "api key expired", nil)
+	}
+
+	t, err := s.tenants.GetByID(ctx, k.TenantID)
+	if err != nil {
+		if errors.Is(err, repo.ErrNotFound) {
+			return nil, 0, newSvcError(http.StatusForbidden, "forbidden", "tenant not found", err)
+		}
+		return nil, 0, newSvcError(http.StatusServiceUnavailable, "auth_unavailable", "tenant lookup failed", err)
+	}
+	if t == nil || !t.Enabled {
+		return nil, 0, newSvcError(http.StatusForbidden, "forbidden", "tenant disabled", nil)
+	}
+
+	meta := &APIKeyAuthMeta{
+		KeyID:      k.ID,
+		TenantID:   k.TenantID,
+		Name:       k.Name,
+		Status:     string(k.Status),
+		KeyPrefix:  k.KeyPrefix,
+		HashAlgo:   k.HashAlgo,
+		MetaJSON:   k.MetaJSON,
+		ScopesJSON: k.ScopesJSON,
+		ExpiresAt:  k.ExpiresAt,
+		RevokedAt:  k.RevokedAt,
+		LastUsedAt: k.LastUsedAt,
+		UpdatedAt:  k.UpdatedAt,
+	}
+
+	if s.keyc != nil {
+		_ = s.keyc.SetByHash(ctx, keyHash, &cache.APIKeyMeta{
+			KeyID:      k.ID,
+			TenantID:   k.TenantID,
+			Status:     string(k.Status),
+			Name:       k.Name,
+			KeyPrefix:  k.KeyPrefix,
+			HashAlgo:   k.HashAlgo,
+			MetaJSON:   k.MetaJSON,
+			ScopesJSON: k.ScopesJSON,
+			ExpiresAt:  k.ExpiresAt,
+			RevokedAt:  k.RevokedAt,
+			LastUsedAt: k.LastUsedAt,
+			UpdatedAt:  k.UpdatedAt,
+		})
+	}
+
+	bestEffortTouchLastUsed(s.keys, k.ID, nowUTC(), net.IP(nil), s.lg)
+	return meta, k.TenantID, nil
 }

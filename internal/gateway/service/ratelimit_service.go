@@ -2,73 +2,70 @@ package service
 
 import (
 	"context"
+	"net/http"
 	"time"
+
+	"api-gateway-platform/internal/cache"
+	"api-gateway-platform/internal/repo"
+
+	"go.uber.org/zap"
 )
 
-type RateLimitInput struct {
-	TenantID int64
-	KeyID    int64
-	RouteID  int64
+type RateLimitService struct {
+	routes  RouteLookupService
+	keys    repo.KeyRepository
+	keyc    *cache.APIKeyCache
+	limiter *cache.TokenBucketLimiter
+	lg      *zap.Logger
 }
 
-type RateLimitResult struct {
-	Allowed      bool
-	Remaining    int64
-	RetryAfterMS int64
-}
-
-// RateLimitService：分布式限流。
-type RateLimitService interface {
-	Allow(ctx context.Context, in RateLimitInput) (bool, *RateLimitResult, error)
-}
-
-// TokenBucketLimiter：适配 internal/cache 的 Lua limiter（避免硬依赖）。
-type TokenBucketLimiter interface {
-	Allow(ctx context.Context, tenantID, routeID, keyID int64, qps, burst int) (allowed bool, remaining int64, retryAfterMS int64, err error)
-}
-
-type DefaultRateLimitService struct {
-	limiter TokenBucketLimiter
-
-	defaultQPS   int
-	defaultBurst int
-	degradeOpen  bool // redis 错误是否放行
-}
-
-func NewRateLimitService(limiter TokenBucketLimiter, qps, burst int, degradeOpen bool) *DefaultRateLimitService {
-	if qps <= 0 {
-		qps = 100
-	}
-	if burst <= 0 {
-		burst = 200
-	}
-	return &DefaultRateLimitService{
-		limiter:      limiter,
-		defaultQPS:   qps,
-		defaultBurst: burst,
-		degradeOpen:  degradeOpen,
+func NewRateLimitService(
+	routes RouteLookupService,
+	keys repo.KeyRepository,
+	keyCache *cache.APIKeyCache,
+	limiter *cache.TokenBucketLimiter,
+	lg *zap.Logger,
+) *RateLimitService {
+	return &RateLimitService{
+		routes:  routes,
+		keys:    keys,
+		keyc:    keyCache,
+		limiter: limiter,
+		lg:      loggerOrNop(lg),
 	}
 }
 
-func (s *DefaultRateLimitService) Allow(ctx context.Context, in RateLimitInput) (bool, *RateLimitResult, error) {
-	if s == nil || s.limiter == nil {
-		return true, &RateLimitResult{Allowed: true}, nil
+// Allow implements middleware.RateLimitService.
+func (s *RateLimitService) Allow(ctx context.Context, tenantID int64, apiKey string, routeID int64) (bool, int64, time.Duration, error) {
+	if s == nil || s.routes == nil || s.keys == nil || s.limiter == nil {
+		return false, 0, 0, newSvcError(http.StatusServiceUnavailable, "ratelimit_unavailable", "ratelimit dependency unavailable", nil)
+	}
+	if tenantID <= 0 || routeID <= 0 {
+		return false, 0, 0, newSvcError(http.StatusBadRequest, "bad_request", "invalid rate limit args", nil)
 	}
 
-	allowed, remaining, retryAfterMS, err := s.limiter.Allow(ctx, in.TenantID, in.RouteID, in.KeyID, s.defaultQPS, s.defaultBurst)
+	r, err := s.routes.GetByID(ctx, routeID)
 	if err != nil {
-		if s.degradeOpen {
-			return true, &RateLimitResult{Allowed: true}, nil
-		}
-		return false, nil, err
+		return false, 0, 0, err
+	}
+	if r == nil || !r.Enabled {
+		return false, 0, 0, newSvcError(http.StatusNotFound, "route_not_found", "route not found", nil)
 	}
 
-	return allowed, &RateLimitResult{
-		Allowed:      allowed,
-		Remaining:    remaining,
-		RetryAfterMS: retryAfterMS,
-	}, nil
-}
+	// 未配置限流 => 放行
+	if r.QPS == nil || r.Burst == nil || *r.QPS <= 0 || *r.Burst <= 0 {
+		return true, -1, 0, nil
+	}
 
-// 预留：你后续可以按 route 维度覆盖 qps/burst，不改签名。
-var _ = time.Second
+	keyID, _, err := resolveKeyFromRaw(ctx, apiKey, s.keys, s.keyc)
+	if err != nil {
+		return false, 0, 0, err
+	}
+
+	allowed, remaining, retryAfterMS, err := s.limiter.Allow(ctx, tenantID, routeID, keyID, *r.QPS, *r.Burst)
+	if err != nil {
+		return false, 0, 0, newSvcError(http.StatusServiceUnavailable, "ratelimit_unavailable", "ratelimit lua failed", err)
+	}
+
+	return allowed, remaining, time.Duration(retryAfterMS) * time.Millisecond, nil
+}

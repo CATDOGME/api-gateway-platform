@@ -12,23 +12,39 @@ import (
 )
 
 func main() {
-	// HTTP 监听地址，默认网关走 8080
-	listen := flag.String("listen", ":8080", "HTTP listen address for gateway")
+	// 配置文件路径
+	configPath := flag.String("config", "configs/gateway.yaml", "path to gateway config file")
+	// 可选覆盖监听地址
+	listen := flag.String("listen", "", "override HTTP listen address for gateway")
 	flag.Parse()
 
-	// 根 ctx + 信号取消
 	root := context.Background()
 	ctx, cancel := bootstrap.WithSignalCancel(root)
 	defer cancel()
 
-	// v0：使用零值 config，内部使用本地友好默认值（本地 MySQL/Redis）
-	// 后续接入 gateway.yaml 时，通过真正的 config 替换这里即可。
-	loggerCfg := config.LoggingConfig{}
-	mysqlCfg := config.MySQLConfig{}
-	redisCfg := config.RedisConfig{}
-	obsCfg := config.ObservabilityConfig{}
+	// 1) 加载 gateway 配置
+	cfg := &config.GatewayConfig{}
+	if err, _ := config.LoadGatewayFromFile(*configPath); err != nil {
+		log.Fatalf("load gateway config failed: %v", err)
+	}
+	config.ApplyGatewayDefaults(cfg)
+	if err := config.ValidateGateway(cfg); err != nil {
+		log.Fatalf("validate gateway config failed: %v", err)
+	}
 
-	deps, err := bootstrap.BuildCommonDeps(ctx, loggerCfg, mysqlCfg, redisCfg, obsCfg)
+	// 2) 命令行优先覆盖监听地址
+	if *listen != "" {
+		cfg.Server.Addr = *listen
+	}
+
+	// 3) 初始化公共依赖
+	deps, err := bootstrap.BuildCommonDeps(
+		ctx,
+		cfg.Logging,
+		cfg.MySQL,
+		cfg.Redis,
+		cfg.Observability,
+	)
 	if err != nil {
 		log.Fatalf("build common deps failed: %v", err)
 	}
@@ -36,22 +52,19 @@ func main() {
 		_ = deps.Close(context.Background())
 	}()
 
-	// 包装为 DepsWithConfig；Cfg 目前为空，路由内可通过 nil 判定使用 env 默认。
-	depsWithCfg := &bootstrap.DepsWithConfig{
+	// 4) 包装为带配置的依赖
+	depsWithCfg := &bootstrap.DepsWithConfig[config.GatewayConfig]{
 		Deps: deps,
-		Cfg:  nil,
+		Cfg:  cfg,
 	}
 
-	// 构建 Gin Engine（网关路由）
+	// 5) 构建 Gin Engine
 	engine := apirouter.NewGatewayEngine(depsWithCfg)
 
-	// HTTP server；ServerConfig 只使用 Addr 字段，超时等在内部有默认值。
-	srvCfg := config.ServerConfig{
-		Addr: *listen,
-	}
-	srv := bootstrap.NewHTTPServerWithDeps(srvCfg, engine)
+	// 6) 构建 HTTP server
+	srv := bootstrap.NewHTTPServerWithDeps(cfg.Server, engine)
 
-	// 优雅退出
+	// 7) 优雅退出
 	if err := bootstrap.ServeWithGracefulShutdown(ctx, deps.Logger, srv, 15*time.Second); err != nil {
 		log.Fatalf("gateway server exited with error: %v", err)
 	}

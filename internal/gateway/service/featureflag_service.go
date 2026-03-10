@@ -2,77 +2,144 @@ package service
 
 import (
 	"context"
-	"hash/fnv"
+	"encoding/json"
+	"net/http"
+	"strings"
+
+	"api-gateway-platform/internal/repo"
+
+	"go.uber.org/zap"
 )
 
-type FeatureFlagsService interface {
-	IsCanary(ctx context.Context, in CanaryInput) (bool, error)
+type FeatureFlagService struct {
+	repo repo.FeatureFlagRepository
+	lg   *zap.Logger
 }
 
-type CanaryInput struct {
-	TenantID int64
-	KeyID    int64
-	// 强制灰度：例如 header X-Canary: 1
-	ForceTag string
-	// 默认策略：hash_by_key / header / tenant
-	Mode string
-	// 分桶比例（0~1），v0 先固定 0
-	Ratio float64
-}
-
-type DefaultFeatureFlagsService struct {
-	defaultMode string
-}
-
-func NewFeatureFlagsService(defaultMode string) *DefaultFeatureFlagsService {
-	if defaultMode == "" {
-		defaultMode = "hash_by_key"
-	}
-	return &DefaultFeatureFlagsService{defaultMode: defaultMode}
-}
-
-func (s *DefaultFeatureFlagsService) IsCanary(ctx context.Context, in CanaryInput) (bool, error) {
-	_ = ctx
-
-	// header 强制
-	if in.ForceTag == "1" || in.ForceTag == "true" || in.ForceTag == "on" {
-		return true, nil
-	}
-
-	mode := in.Mode
-	if mode == "" {
-		mode = s.defaultMode
-	}
-	ratio := in.Ratio
-	if ratio <= 0 {
-		return false, nil
-	}
-	if ratio >= 1 {
-		return true, nil
-	}
-
-	switch mode {
-	case "hash_by_key":
-		return hashBucket64(uint64(in.KeyID)) < ratio, nil
-	case "tenant":
-		return hashBucket64(uint64(in.TenantID)) < ratio, nil
-	default:
-		return false, nil
+func NewFeatureFlagService(r repo.FeatureFlagRepository, lg *zap.Logger) *FeatureFlagService {
+	return &FeatureFlagService{
+		repo: r,
+		lg:   loggerOrNop(lg),
 	}
 }
 
-func hashBucket64(x uint64) float64 {
-	h := fnv.New64a()
-	var b [8]byte
-	b[0] = byte(x)
-	b[1] = byte(x >> 8)
-	b[2] = byte(x >> 16)
-	b[3] = byte(x >> 24)
-	b[4] = byte(x >> 32)
-	b[5] = byte(x >> 40)
-	b[6] = byte(x >> 48)
-	b[7] = byte(x >> 56)
-	_, _ = h.Write(b[:])
-	// [0,1)
-	return float64(h.Sum64()%10000) / 10000.0
+// Evaluate implements middleware.FeatureFlagService.
+func (s *FeatureFlagService) Evaluate(ctx context.Context, tenantID int64, apiKey string, headers map[string]string) (map[string]bool, error) {
+	if s == nil || s.repo == nil {
+		return nil, newSvcError(http.StatusServiceUnavailable, "featureflag_unavailable", "feature flag dependency unavailable", nil)
+	}
+	if tenantID <= 0 {
+		return map[string]bool{}, nil
+	}
+
+	enabled := true
+	flags, _, err := s.repo.List(ctx, repo.FeatureFlagListQuery{
+		TenantID: tenantID,
+		Enabled:  &enabled,
+		Limit:    200,
+		Offset:   0,
+	})
+	if err != nil {
+		return nil, newSvcError(http.StatusServiceUnavailable, "featureflag_unavailable", "feature flag list failed", err)
+	}
+
+	h := canonicalHeaders(headers)
+	out := make(map[string]bool, len(flags))
+	for _, ff := range flags {
+		if !ff.Enabled {
+			continue
+		}
+		ok := true
+		if len(strings.TrimSpace(string(ff.RulesJSON))) > 0 {
+			ok = evalFeatureFlagRules(json.RawMessage(ff.RulesJSON), apiKey, h)
+		}
+		out[ff.Key] = ok
+	}
+	return out, nil
+}
+
+func evalFeatureFlagRules(raw json.RawMessage, apiKey string, headers map[string]string) bool {
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return false
+	}
+
+	if v, ok := obj["header_equals"]; ok {
+		if !matchHeaderEquals(v, headers) {
+			return false
+		}
+	}
+	if v, ok := obj["header_exists"]; ok {
+		if !matchHeaderExists(v, headers) {
+			return false
+		}
+	}
+	if v, ok := obj["api_key_prefixes"]; ok {
+		if !matchAPIKeyPrefixes(v, apiKey) {
+			return false
+		}
+	}
+	if v, ok := obj["percent"]; ok {
+		if !matchPercent(v, apiKey) {
+			return false
+		}
+	}
+	return true
+}
+
+func matchHeaderEquals(v any, headers map[string]string) bool {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return false
+	}
+	for k, vv := range m {
+		want := strings.TrimSpace(toString(vv))
+		got := headers[http.CanonicalHeaderKey(strings.TrimSpace(k))]
+		if got != want {
+			return false
+		}
+	}
+	return true
+}
+
+func matchHeaderExists(v any, headers map[string]string) bool {
+	arr, ok := v.([]any)
+	if !ok {
+		return false
+	}
+	for _, item := range arr {
+		k := http.CanonicalHeaderKey(strings.TrimSpace(toString(item)))
+		if _, ok := headers[k]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func matchAPIKeyPrefixes(v any, apiKey string) bool {
+	arr, ok := v.([]any)
+	if !ok {
+		return false
+	}
+	for _, item := range arr {
+		pfx := strings.TrimSpace(toString(item))
+		if pfx != "" && strings.HasPrefix(apiKey, pfx) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchPercent(v any, seed string) bool {
+	p, ok := toInt(v)
+	if !ok {
+		return false
+	}
+	if p <= 0 {
+		return false
+	}
+	if p >= 100 {
+		return true
+	}
+	return bucketPercent(seed) < p
 }

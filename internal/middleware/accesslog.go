@@ -30,7 +30,7 @@ func AccessLog(lg *zap.Logger, cfg AccessLogConfig) gin.HandlerFunc {
 		c.Writer = sw
 
 		c.Next()
-
+ 
 		lat := time.Since(start)
 		status := sw.Status()
 		size := sw.Size()

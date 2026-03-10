@@ -25,8 +25,8 @@ func (p PageRequest) Normalize() PageRequest {
 // ---------- Auth ----------
 
 type AdminLoginRequest struct {
-	Username string `json:"username"`
-	Password string `json:"password"`
+	Username string `json:"username" binding:"required"`
+	Password string `json:"password" binding:"required"`
 }
 
 // ---------- Tenant ----------
@@ -54,6 +54,10 @@ type ListTenantRequest struct {
 
 // ---------- API Key ----------
 
+type DeleteKeyRequest struct {
+	ExpectedVersion int64 `json:"expected_version"`
+}
+
 type CreateKeyRequest struct {
 	TenantID int64  `json:"tenant_id"`
 	Name     string `json:"name"`
@@ -65,6 +69,7 @@ type CreateKeyRequest struct {
 }
 
 type UpdateKeyRequest struct {
+	ExpectedVersion   int64   `json:"expected_version"`
 	Name              *string `json:"name"`
 	Note              *string `json:"note"`
 	Enabled           *bool   `json:"enabled"`
@@ -116,9 +121,11 @@ type UpdateRouteRequest struct {
 
 type ListRouteRequest struct {
 	PageRequest
-	TenantID int64  `json:"tenant_id" form:"tenant_id"`
-	Keyword  string `json:"keyword" form:"keyword"`
-	Enabled  *bool  `json:"enabled" form:"enabled"`
+	TenantID       int64   `json:"tenant_id" form:"tenant_id"`
+	Keyword        string  `json:"keyword" form:"keyword"`
+	Enabled        *bool   `json:"enabled" form:"enabled"`
+	Method         *string `json:"method" form:"method"`
+	PathPrefixLike string  `json:"path_prefix_like" form:"path_prefix_like"`
 }
 
 // ---------- Policy / ACL ----------
@@ -141,9 +148,9 @@ type ACLRule struct {
 // ---------- Publish ----------
 
 type PublishRequest struct {
-	Note         string `json:"note"`
-	ForceRebuild bool   `json:"force_rebuild"`
-	TenantID     *int64 `json:"tenant_id"`
+	TenantID int64  `json:"tenant_id" binding:"required"`
+	Note     string `json:"note"`
+	Actor    string `json:"actor"`
 }
 
 // ---------- FeatureFlag ----------

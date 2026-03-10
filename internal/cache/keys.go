@@ -7,7 +7,6 @@ import "fmt"
 type Keys struct {
 	Prefix string // 全局前缀，例如 "gw:"（可为空）
 
-	// 业务前缀（可从 config 映射）
 	APIKeyPrefix    string // apikey meta cache： "apikey:"
 	ACLPrefix       string // acl cache： "acl:"
 	PolicyPrefix    string // policy snapshot： "policy:snapshot:"
@@ -15,7 +14,6 @@ type Keys struct {
 	QuotaPrefix     string // quota state： "quota:"
 }
 
-// DefaultKeys：适配你当前 gateway.yaml（key_prefix 等）
 func DefaultKeys() Keys {
 	return Keys{
 		Prefix:          "",
@@ -34,10 +32,16 @@ func (k Keys) withPrefix(s string) string {
 	return k.Prefix + s
 }
 
-// APIKeyMetaKey：缓存 apikey 元信息（按 hash / id）
+// APIKeyMetaKey：缓存 apikey 元信息（按 hash）
 // 例：apikey:hash:<sha256>
 func (k Keys) APIKeyMetaKey(keyHash string) string {
 	return k.withPrefix(fmt.Sprintf("%shash:%s", k.APIKeyPrefix, keyHash))
+}
+
+// APIKeyMetaIDKey：缓存 apikey 元信息（按 id）
+// 例：apikey:id:<keyID>
+func (k Keys) APIKeyMetaIDKey(keyID int64) string {
+	return k.withPrefix(fmt.Sprintf("%sid:%d", k.APIKeyPrefix, keyID))
 }
 
 // ACLTenantKey：tenant 级 ACL cache

@@ -1,71 +1,49 @@
 package handler
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"strings"
 	"time"
 
-	"api-gateway-platform/internal/gateway/guards"
 	"api-gateway-platform/internal/gateway/service"
+	"api-gateway-platform/internal/middleware"
+	"api-gateway-platform/internal/repo"
 
 	"github.com/gin-gonic/gin"
+	"go.uber.org/zap"
 )
 
-// ProxyHandler：统一入口：鉴权 -> ACL -> 限流/配额 -> 路由匹配 -> reverse proxy -> 审计
 type ProxyHandler struct {
-	mode guards.DependencyMode
-
-	reqIDHeader  string
-	apiKeyHeader string
-
-	auth  service.AuthService
-	acl   service.ACLService
-	rl    service.RateLimitService
-	quota service.QuotaService
-	audit service.AuditService
-	route service.RouteService
-	rt    http.RoundTripper
-
-	// v0 默认上游超时；后续可改为从 cfg 注入，但不改签名
-	upstreamTimeout time.Duration
+	routeSvc  service.RouteLookupService
+	auditSvc  service.AuditRecorder
+	transport http.RoundTripper
+	logger    *zap.Logger
 }
 
 func NewProxyHandler(
-	mode guards.DependencyMode,
-	reqIDHeader string,
-	apiKeyHeader string,
-	auth service.AuthService,
-	acl service.ACLService,
-	rl service.RateLimitService,
-	quota service.QuotaService,
-	audit service.AuditService,
-	route service.RouteService,
+	routeSvc service.RouteLookupService,
+	auditSvc service.AuditRecorder,
 	transport http.RoundTripper,
+	logger *zap.Logger,
 ) *ProxyHandler {
-	if reqIDHeader == "" {
-		reqIDHeader = "X-Request-Id"
-	}
-	if apiKeyHeader == "" {
-		apiKeyHeader = "X-Api-Key"
-	}
 	if transport == nil {
 		transport = http.DefaultTransport
 	}
+	if logger == nil {
+		logger = zap.NewNop()
+	}
 	return &ProxyHandler{
-		mode:            mode,
-		reqIDHeader:     reqIDHeader,
-		apiKeyHeader:    apiKeyHeader,
-		auth:            auth,
-		acl:             acl,
-		rl:              rl,
-		quota:           quota,
-		audit:           audit,
-		route:           route,
-		rt:              transport,
-		upstreamTimeout: 2500 * time.Millisecond,
+		routeSvc:  routeSvc,
+		auditSvc:  auditSvc,
+		transport: transport,
+		logger:    logger,
 	}
 }
 
@@ -73,187 +51,358 @@ func (h *ProxyHandler) Handle() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		start := time.Now()
 
-		// 1) request id（由 middleware 注入也行，这里兜底取）
-		rid := c.GetHeader(h.reqIDHeader)
-
-		// 2) apikey auth
-		apiKey := c.GetHeader(h.apiKeyHeader)
-		authRes, err := h.auth.Authenticate(c.Request.Context(), apiKey)
+		route, err := h.resolveRoute(c)
 		if err != nil {
-			if h.mode.DecideOnError() {
-				// fail-open：依赖错误放行（仍尝试路由/转发）
-			} else {
-				c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
-				return
-			}
-		}
-		if authRes == nil && !h.mode.DecideOnError() {
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+			_ = c.Error(err)
+			h.writeProxyError(c, http.StatusNotFound, "route_not_found", "route not found")
+			h.recordAudit(c, nil, http.StatusNotFound, time.Since(start), err)
 			return
 		}
 
-		// 3) route match（可依赖 authRes/headers/tenant）
-		rt, err := h.route.Match(c.Request.Context(), service.RouteMatchInput{
-			Method:    c.Request.Method,
-			Path:      c.Request.URL.Path,
-			Host:      c.Request.Host,
-			Headers:   copyHeaders(c.Request.Header),
-			Auth:      authRes,
-			RequestID: rid,
-		})
-		if err != nil {
-			if h.mode.DecideOnError() {
-				// fail-open：无法匹配时走 404（避免转发到未知 upstream）
-				c.JSON(http.StatusNotFound, gin.H{"error": "route not found"})
-				return
-			}
-			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "route match failed"})
-			return
-		}
-		if rt == nil || rt.Upstream == "" {
-			c.JSON(http.StatusNotFound, gin.H{"error": "route not found"})
-			return
-		}
-
-		tenantID, keyID := int64(0), int64(0)
-		if authRes != nil {
-			tenantID, keyID = authRes.TenantID, authRes.KeyID
-		}
-
-		// 4) ACL
-		if h.acl != nil {
-			allow, aerr := h.acl.Allow(c.Request.Context(), service.ACLInput{
-				TenantID: tenantID,
-				KeyID:    keyID,
-				Method:   c.Request.Method,
-				Path:     c.Request.URL.Path,
-				RouteID:  rt.RouteID,
-			})
-			if aerr != nil && !h.mode.DecideOnError() {
-				c.JSON(http.StatusServiceUnavailable, gin.H{"error": "acl unavailable"})
-				return
-			}
-			if aerr == nil && !allow {
-				c.JSON(http.StatusForbidden, gin.H{"error": "forbidden"})
-				return
-			}
-		}
-
-		// 5) rate limit
-		if h.rl != nil {
-			allowed, _, rerr := h.rl.Allow(c.Request.Context(), service.RateLimitInput{
-				TenantID: tenantID,
-				KeyID:    keyID,
-				RouteID:  rt.RouteID,
-			})
-			if rerr != nil && !h.mode.DecideOnError() {
-				c.JSON(http.StatusServiceUnavailable, gin.H{"error": "ratelimit unavailable"})
-				return
-			}
-			if rerr == nil && !allowed {
-				c.JSON(http.StatusTooManyRequests, gin.H{"error": "rate limited"})
-				return
-			}
-		}
-
-		// 6) quota
-		if h.quota != nil {
-			ok, _, qerr := h.quota.Consume(c.Request.Context(), service.QuotaInput{
-				TenantID: tenantID,
-				KeyID:    keyID,
-				RouteID:  rt.RouteID,
-				Window:   rt.QuotaWindow,
-				Cost:     1,
-			})
-			if qerr != nil && !h.mode.DecideOnError() {
-				c.JSON(http.StatusServiceUnavailable, gin.H{"error": "quota unavailable"})
-				return
-			}
-			if qerr == nil && !ok {
-				c.JSON(http.StatusPaymentRequired, gin.H{"error": "quota exceeded"})
-				return
-			}
-		}
-
-		// 7) reverse proxy
-		target, err := url.Parse(rt.Upstream)
+		target, err := url.Parse(strings.TrimSpace(route.UpstreamURL))
 		if err != nil || target.Scheme == "" || target.Host == "" {
-			c.JSON(http.StatusBadGateway, gin.H{"error": "bad upstream"})
+			h.writeProxyError(c, http.StatusBadGateway, "bad_upstream", "invalid upstream configuration")
+			h.recordAudit(c, route, http.StatusBadGateway, time.Since(start), err)
 			return
 		}
 
-		// ctx timeout（不改签名，v0 固定；后续改为 cfg 注入）
-		req := c.Request.Clone(c.Request.Context())
-		ctx, cancel := contextWithTimeout(req.Context(), h.upstreamTimeout)
-		defer cancel()
-		req = req.WithContext(ctx)
+		// 为了记录响应码/字节数，这里包一层 writer。
+		sw := &statusCaptureWriter{ResponseWriter: c.Writer, status: http.StatusOK}
+		c.Writer = sw
 
-		// 设置上游路径：保留原 path（你在 router 里已 strip /proxy）
-		// 如果 route 配置有 rewrite，可后续在 RouteMatchResult 中增加字段，不改这里签名
-		req.URL.Scheme = target.Scheme
-		req.URL.Host = target.Host
-		req.Host = target.Host
-
-		proxy := &httputil.ReverseProxy{
-			Director: func(r *http.Request) {
-				// 保留 query
-				r.URL.Scheme = target.Scheme
-				r.URL.Host = target.Host
-				// path 保留
+		rp := &httputil.ReverseProxy{
+			Director: func(req *http.Request) {
+				rewriteRequest(req, c.Request, target, route)
 			},
-			Transport: h.rt,
-			ErrorHandler: func(rw http.ResponseWriter, r *http.Request, e error) {
-				_ = e
-				rw.Header().Set("Content-Type", "application/json; charset=utf-8")
-				rw.WriteHeader(http.StatusBadGateway)
-				_, _ = rw.Write([]byte(`{"error":"upstream unavailable"}`))
+			Transport: h.transport,
+			ModifyResponse: func(resp *http.Response) error {
+				// 给上游响应补充一些安全头不影响；你全局 middleware 里也会加。
+				return nil
 			},
+			ErrorHandler: func(rw http.ResponseWriter, req *http.Request, proxyErr error) {
+				h.logger.Warn("proxy upstream error",
+					zap.String("rid", middleware.GetRequestID(c)),
+					zap.String("method", c.Request.Method),
+					zap.String("path", c.Request.URL.Path),
+					zap.String("upstream", route.UpstreamURL),
+					zap.Error(proxyErr),
+				)
+				if !sw.Written() {
+					writeJSONError(rw, http.StatusBadGateway, "bad_gateway", "upstream request failed", middleware.GetRequestID(c))
+				}
+			},
+			BufferPool: newByteBufferPool(),
 		}
 
-		// 审计（异步/尽量不阻塞）
-		if h.audit != nil {
-			_ = h.audit.Enqueue(c.Request.Context(), service.AuditEvent{
-				TS:        start,
-				LatencyMS: time.Since(start).Milliseconds(),
-				RequestID: rid,
-				Method:    c.Request.Method,
-				Path:      c.Request.URL.Path,
-				TenantID:  tenantID,
-				KeyID:     keyID,
-				RouteID:   rt.RouteID,
-				Upstream:  rt.Upstream,
-				ClientIP:  c.ClientIP(),
-			})
+		rp.ServeHTTP(sw, c.Request)
+
+		status := sw.Status()
+		h.recordAudit(c, route, status, time.Since(start), nil)
+	}
+}
+
+func (h *ProxyHandler) resolveRoute(c *gin.Context) (*repo.Route, error) {
+	if c == nil {
+		return nil, errors.New("nil gin context")
+	}
+
+	if r, ok := middleware.GetRoute(c); ok && r != nil {
+		return r, nil
+	}
+
+	if h.routeSvc == nil {
+		return nil, errors.New("route service unavailable")
+	}
+
+	tenantID := getInt64(c, middleware.CtxKeyTenantID)
+	if tenantID <= 0 {
+		return nil, errors.New("tenant not resolved")
+	}
+
+	return h.routeSvc.Match(c.Request.Context(), tenantID, c.Request.Method, c.Request.URL.Path)
+}
+
+func (h *ProxyHandler) writeProxyError(c *gin.Context, status int, code, msg string) {
+	if c == nil {
+		return
+	}
+	c.AbortWithStatusJSON(status, gin.H{
+		"error": gin.H{
+			"code":    code,
+			"message": msg,
+			"rid":     middleware.GetRequestID(c),
+		},
+	})
+}
+
+func (h *ProxyHandler) recordAudit(c *gin.Context, route *repo.Route, status int, latency time.Duration, cause error) {
+	if h == nil || h.auditSvc == nil || c == nil {
+		return
+	}
+
+	tenantID := getInt64(c, middleware.CtxKeyTenantID)
+	keyID := extractKeyID(c)
+	routeID := int64(0)
+	if route != nil {
+		routeID = route.ID
+	} else {
+		routeID = getInt64(c, middleware.CtxKeyRouteID)
+	}
+
+	extra := map[string]any{
+		"host":       c.Request.Host,
+		"query":      c.Request.URL.RawQuery,
+		"flags":      getAny(c, middleware.CtxKeyFlags),
+		"upstream":   "",
+		"route_name": "",
+	}
+	if route != nil {
+		extra["upstream"] = route.UpstreamURL
+		extra["route_name"] = route.Name
+	}
+	if cause != nil {
+		extra["error"] = cause.Error()
+	}
+
+	extraJSON := marshalJSONCompact(extra)
+
+	ev := repo.AuditEvent{
+		TenantID:  tenantID,
+		KeyID:     keyID,
+		RouteID:   routeID,
+		Method:    c.Request.Method,
+		Path:      c.Request.URL.Path,
+		Status:    status,
+		LatencyMS: latency.Milliseconds(),
+		RequestID: middleware.GetRequestID(c),
+		IP:        clientIP(c),
+		UserAgent: c.Request.UserAgent(),
+		CreatedAt: time.Now().UTC(),
+		ExtraJSON: extraJSON,
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
+	defer cancel()
+
+	if err := h.auditSvc.Record(ctx, ev); err != nil {
+		h.logger.Warn("audit record failed",
+			zap.String("rid", middleware.GetRequestID(c)),
+			zap.Error(err),
+		)
+	}
+}
+
+func rewriteRequest(out *http.Request, in *http.Request, target *url.URL, route *repo.Route) {
+	out.URL.Scheme = target.Scheme
+	out.URL.Host = target.Host
+	out.Host = target.Host
+
+	basePath := strings.TrimRight(target.Path, "/")
+	reqPath := in.URL.Path
+	if reqPath == "" {
+		reqPath = "/"
+	}
+
+	// 直接把原请求 path 拼到 target path 后。
+	// 你的 route 已经是 path_prefix 匹配，所以这里保持透明转发。
+	switch {
+	case basePath == "":
+		out.URL.Path = reqPath
+	case reqPath == "/":
+		out.URL.Path = basePath
+	default:
+		out.URL.Path = basePath + reqPath
+	}
+
+	// 透传 query
+	out.URL.RawQuery = in.URL.RawQuery
+
+	// 常见代理头
+	appendForwardedHeaders(out, in)
+
+	// 可选附加
+	if route != nil && route.ID > 0 {
+		out.Header.Set("X-Gateway-Route-Id", itoa64(route.ID))
+	}
+}
+
+func appendForwardedHeaders(out *http.Request, in *http.Request) {
+	if out.Header == nil {
+		out.Header = make(http.Header)
+	}
+	if ip, _, err := net.SplitHostPort(strings.TrimSpace(in.RemoteAddr)); err == nil && ip != "" {
+		prior := out.Header.Get("X-Forwarded-For")
+		if prior == "" {
+			out.Header.Set("X-Forwarded-For", ip)
+		} else {
+			out.Header.Set("X-Forwarded-For", prior+", "+ip)
 		}
-
-		proxy.ServeHTTP(c.Writer, req)
+	}
+	if in.TLS != nil {
+		out.Header.Set("X-Forwarded-Proto", "https")
+	} else {
+		out.Header.Set("X-Forwarded-Proto", "http")
+	}
+	if host := strings.TrimSpace(in.Host); host != "" {
+		out.Header.Set("X-Forwarded-Host", host)
 	}
 }
 
-func copyHeaders(h http.Header) map[string][]string {
-	out := make(map[string][]string, len(h))
-	for k, v := range h {
-		out[k] = append([]string(nil), v...)
-	}
-	return out
+func writeJSONError(w http.ResponseWriter, status int, code, msg, rid string) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"error": map[string]any{
+			"code":    code,
+			"message": msg,
+			"rid":     rid,
+		},
+	})
 }
 
-func contextWithTimeout(parentCtx any, d time.Duration) (any, func()) {
-	// 为了避免这里引入 context 又导致你项目里重复封装；用最小实现。
-	// 若你希望严格类型，这里可直接改回：context.WithTimeout(ctx, d)
-	type cancelFunc = func()
-	type withTimeout interface {
-		Deadline() (time.Time, bool)
-		Done() <-chan struct{}
-		Err() error
-		Value(key any) any
-	}
-	_ = withTimeout(nil)
-
-	// fallback：不加超时（不影响功能）
-	return parentCtx, func() {}
+type statusCaptureWriter struct {
+	gin.ResponseWriter
+	status int
+	bytes  int
 }
 
-// 兼容：如果你后续要在这里用 context，直接删掉上面的 contextWithTimeout，改为标准库 context.WithTimeout。
-var _ = errors.New
-var _ = strings.Contains
+func (w *statusCaptureWriter) WriteHeader(code int) {
+	w.status = code
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusCaptureWriter) Write(b []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	n, err := w.ResponseWriter.Write(b)
+	w.bytes += n
+	return n, err
+}
+
+func (w *statusCaptureWriter) Status() int {
+	if w.status == 0 {
+		return http.StatusOK
+	}
+	return w.status
+}
+
+type byteBufferPool struct {
+	pool chan *bytes.Buffer
+}
+
+func newByteBufferPool() *byteBufferPool {
+	return &byteBufferPool{
+		pool: make(chan *bytes.Buffer, 128),
+	}
+}
+
+func (p *byteBufferPool) Get() []byte {
+	select {
+	case b := <-p.pool:
+		return b.Bytes()[:0]
+	default:
+		buf := bytes.NewBuffer(make([]byte, 0, 32*1024))
+		return buf.Bytes()[:0]
+	}
+}
+
+func (p *byteBufferPool) Put(b []byte) {
+	if cap(b) == 0 || cap(b) > 256*1024 {
+		return
+	}
+	buf := bytes.NewBuffer(b[:0])
+	select {
+	case p.pool <- buf:
+	default:
+	}
+}
+
+func clientIP(c *gin.Context) string {
+	if c == nil {
+		return ""
+	}
+	return strings.TrimSpace(c.ClientIP())
+}
+
+func extractKeyID(c *gin.Context) int64 {
+	if c == nil {
+		return 0
+	}
+	if v, ok := c.Get("apikey_meta"); ok && v != nil {
+		switch m := v.(type) {
+		case interface{ GetKeyID() int64 }:
+			return m.GetKeyID()
+		default:
+			// 兼容 service.APIKeyAuthMeta
+			b, err := json.Marshal(m)
+			if err == nil {
+				var tmp struct {
+					KeyID int64 `json:"key_id"`
+				}
+				if json.Unmarshal(b, &tmp) == nil {
+					return tmp.KeyID
+				}
+			}
+		}
+	}
+	return 0
+}
+
+func getInt64(c *gin.Context, key string) int64 {
+	if c == nil {
+		return 0
+	}
+	v, ok := c.Get(key)
+	if !ok {
+		return 0
+	}
+	switch x := v.(type) {
+	case int64:
+		return x
+	case int:
+		return int64(x)
+	case uint64:
+		return int64(x)
+	default:
+		return 0
+	}
+}
+
+func getAny(c *gin.Context, key string) any {
+	if c == nil {
+		return nil
+	}
+	v, _ := c.Get(key)
+	return v
+}
+
+func marshalJSONCompact(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+func itoa64(n int64) string {
+	if n == 0 {
+		return "0"
+	}
+	neg := n < 0
+	if neg {
+		n = -n
+	}
+	var buf [32]byte
+	i := len(buf)
+	for n > 0 {
+		i--
+		buf[i] = byte('0' + n%10)
+		n /= 10
+	}
+	if neg {
+		i--
+		buf[i] = '-'
+	}
+	return string(buf[i:])
+}

@@ -52,18 +52,30 @@ KEY idx_api_keys_rotated_from (rotated_from_key_id)
 
 -- ---------- routes ----------
 CREATE TABLE IF NOT EXISTS routes (
-id         BIGINT PRIMARY KEY AUTO_INCREMENT,
-tenant_id  BIGINT NOT NULL,
-method     VARCHAR(16) NOT NULL,
-path       VARCHAR(512) NOT NULL,
-upstream   VARCHAR(1024) NOT NULL,
-enabled    TINYINT(1) NOT NULL DEFAULT 1,
-meta_json  LONGTEXT NULL,
-created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-UNIQUE KEY uk_routes (tenant_id, method, path),
+id             BIGINT PRIMARY KEY AUTO_INCREMENT,
+tenant_id      BIGINT NOT NULL,
+name           VARCHAR(128) NOT NULL,
+method         VARCHAR(16) NOT NULL,
+path_prefix    VARCHAR(512) NOT NULL,
+upstream_url   VARCHAR(1024) NOT NULL,
+
+quota_window   VARCHAR(16) NULL,
+daily_quota    BIGINT UNSIGNED NULL,
+qps            INT UNSIGNED NULL,
+burst          INT UNSIGNED NULL,
+
+enabled        TINYINT(1) NOT NULL DEFAULT 1,
+meta_json      LONGTEXT NULL,
+
+created_at     TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+updated_at     TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+
+UNIQUE KEY uk_routes (tenant_id, method, path_prefix),
 KEY idx_routes_tenant_enabled (tenant_id, enabled),
-KEY idx_routes_tenant_path (tenant_id, path(191))
+KEY idx_routes_tenant_path_prefix (tenant_id, path_prefix(191)),
+
+CONSTRAINT fk_routes_tenant
+FOREIGN KEY (tenant_id) REFERENCES tenants(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 -- ---------- acl_rules ----------

@@ -3,6 +3,7 @@ package router
 import (
 	"api-gateway-platform/internal/config"
 	"net/http"
+	"time"
 
 	"api-gateway-platform/internal/admin/handler"
 	"api-gateway-platform/internal/admin/service"
@@ -34,14 +35,14 @@ func NewAdminEngine(deps *bootstrap.DepsWithConfig[config.AdminConfig]) *gin.Eng
 
 	// ---- metrics (allowlist) ----
 	metricsPath := "/metrics"
-	cfg, _ := deps.Cfg.(*config.AdminConfig)
-	if deps != nil && deps.Cfg != nil && cfg.Observability.Metrics.Path != "" {
-		metricsPath = cfg.Observability.Metrics.Path
+
+	if deps != nil && deps.Cfg != nil && deps.Cfg.Observability.Metrics.Path != "" {
+		metricsPath = deps.Cfg.Observability.Metrics.Path
 	}
-	if deps != nil && deps.Deps != nil && deps.Registry != nil && (deps.Cfg == nil || cfg.Observability.Metrics.Enabled) {
+	if deps != nil && deps.Deps != nil && deps.Registry != nil && (deps.Cfg == nil || deps.Cfg.Observability.Metrics.Enabled) {
 		allow := []string{"127.0.0.1/32"}
-		if deps.Cfg != nil && len(cfg.Observability.Metrics.AllowCIDRs) > 0 {
-			allow = cfg.Observability.Metrics.AllowCIDRs
+		if deps.Cfg != nil && len(deps.Cfg.Observability.Metrics.AllowCIDRs) > 0 {
+			allow = deps.Cfg.Observability.Metrics.AllowCIDRs
 		}
 		al := middleware.NewAllowList(allow)
 		r.GET(metricsPath, al.Middleware(), gin.WrapH(promhttp.HandlerFor(deps.Registry, promhttp.HandlerOpts{})))
@@ -56,11 +57,12 @@ func NewAdminEngine(deps *bootstrap.DepsWithConfig[config.AdminConfig]) *gin.Eng
 	featureFlagRepo := repo.NewFeatureFlagRepo(deps.Gorm)
 	auditRepo := repo.NewAuditRepo(deps.Gorm)
 	rbacRepo := repo.NewRBACRepo(deps.Gorm)
+	adminUserRepo := repo.NewAdminUserRepo(deps.Gorm)
 
 	tenantSvc := service.NewTenantService(tenantRepo)
 	keySvc := service.NewKeyService(keyRepo, tenantRepo)
 	routeSvc := service.NewRouteService(routeRepo)
-	policySvc := service.NewPolicyService(policyRepo, aclRepo, tenantRepo, keyRepo, routeRepo)
+	policySvc := service.NewPolicyService(policyRepo, aclRepo, tenantRepo, keyRepo, routeRepo, featureFlagRepo)
 	featureFlagSvc := service.NewFeatureFlagService(featureFlagRepo)
 	auditSvc := service.NewAuditService(auditRepo)
 	publishSvc := service.NewPublishService(
@@ -69,6 +71,22 @@ func NewAdminEngine(deps *bootstrap.DepsWithConfig[config.AdminConfig]) *gin.Eng
 		deps,
 	)
 	rbacSvc := service.NewRBACService(rbacRepo)
+	issuer := deps.Cfg.Admin.Auth.JWT.Issuer
+	if issuer == "" {
+		issuer = "gateway-admin"
+	}
+
+	ttl := deps.Cfg.Admin.Auth.JWT.TokenTTL()
+	if ttl <= 0 {
+		ttl = 24 * time.Hour
+	}
+
+	adminAuthSvc := service.NewAdminAuthService(
+		adminUserRepo,
+		deps.Cfg.Admin.Auth.JWT.HMACSecret,
+		issuer,
+		ttl,
+	)
 
 	tenantH := handler.NewTenantHandler(tenantSvc)
 	keyH := handler.NewKeyHandler(keySvc)
@@ -78,50 +96,58 @@ func NewAdminEngine(deps *bootstrap.DepsWithConfig[config.AdminConfig]) *gin.Eng
 	auditH := handler.NewAuditQueryHandler(auditSvc)
 	ffH := handler.NewFeatureFlagHandler(featureFlagSvc)
 	healthH := handler.NewHealthHandler(deps)
+	adminAuthH := handler.NewAdminAuthHandler(adminAuthSvc)
+	adminAuthM := middleware.AdminAuth(adminAuthSvc)
 	_ = rbacSvc
 
 	// ---- routes (stable) ----
 	v1 := r.Group("/api/v1")
 
-	// health (admin api)
-	v1.GET("/health", func(c *gin.Context) { healthH.Health(c) })
+	// 公开接口
+	v1.GET("/health", healthH.Health)
+	v1.POST("/admin/login", adminAuthH.Login())
+	v1.GET("/admin/me", adminAuthM, adminAuthH.Me())
+
+	// 受保护接口
+	secured := v1.Group("/")
+	secured.Use(adminAuthM)
 
 	// tenants
-	v1.POST("/tenants", func(c *gin.Context) { tenantH.Create(c) })
-	v1.GET("/tenants", func(c *gin.Context) { tenantH.List(c) })
-	v1.GET("/tenants/:id", func(c *gin.Context) { tenantH.Get(c) })
-	v1.PUT("/tenants/:id", func(c *gin.Context) { tenantH.Update(c) })
-	v1.DELETE("/tenants/:id", func(c *gin.Context) { tenantH.Delete(c) })
+	v1.POST("/tenants", tenantH.Create)
+	v1.GET("/tenants", tenantH.List)
+	v1.GET("/tenants/:id", tenantH.Get)
+	v1.PUT("/tenants/:id", tenantH.Update)
+	v1.DELETE("/tenants/:id", tenantH.Delete)
 
 	// keys
-	v1.POST("/keys", func(c *gin.Context) { keyH.Create(c) })
-	v1.GET("/keys", func(c *gin.Context) { keyH.List(c) })
-	v1.GET("/keys/:id", func(c *gin.Context) { keyH.Get(c) })
-	v1.PUT("/keys/:id", func(c *gin.Context) { keyH.Update(c) })
-	v1.DELETE("/keys/:id", func(c *gin.Context) { keyH.Delete(c) })
+	v1.POST("/keys", keyH.Create)
+	v1.GET("/keys", keyH.List)
+	v1.GET("/keys/:id", keyH.Get)
+	v1.PUT("/keys/:id", keyH.Update)
+	v1.DELETE("/keys/:id", keyH.Delete)
 
 	// routes
-	v1.POST("/routes", func(c *gin.Context) { routeH.Create(c) })
-	v1.GET("/routes", func(c *gin.Context) { routeH.List(c) })
-	v1.GET("/routes/:id", func(c *gin.Context) { routeH.Get(c) })
-	v1.PUT("/routes/:id", func(c *gin.Context) { routeH.Update(c) })
-	v1.DELETE("/routes/:id", func(c *gin.Context) { routeH.Delete(c) })
+	v1.POST("/routes", routeH.Create)
+	v1.GET("/routes", routeH.List)
+	v1.GET("/routes/:id", routeH.Get)
+	v1.PUT("/routes/:id", routeH.Update)
+	v1.DELETE("/routes/:id", routeH.Delete)
 
 	// policy / acl
 	// 约定：ACL 作为 policy 的一部分管理；后续你也可以拆成 /acl/*
-	v1.POST("/policies/acl", func(c *gin.Context) { policyH.UpsertACL(c) })
-	v1.GET("/policies/acl", func(c *gin.Context) { policyH.ListACL(c) })
+	v1.POST("/policies/acl", policyH.UpsertACL())
+	v1.GET("/policies/acl", policyH.GetACL())
 
 	// feature flags
-	v1.POST("/featureflags", func(c *gin.Context) { ffH.Upsert(c) })
-	v1.GET("/featureflags", func(c *gin.Context) { ffH.List(c) })
+	v1.POST("/featureflags", ffH.Upsert())
+	v1.GET("/featureflags", ffH.List())
 
 	// publish
-	v1.POST("/publish", func(c *gin.Context) { publishH.Publish(c) })
-	v1.GET("/publish/versions", func(c *gin.Context) { publishH.ListVersions(c) })
+	v1.POST("/publish", publishH.Publish())
+	v1.GET("/publish/versions", publishH.ListVersions())
 
 	// audit query
-	v1.GET("/audit/events", func(c *gin.Context) { auditH.Query(c) })
+	v1.GET("/audit/events", auditH.Query())
 
 	// default 404
 	r.NoRoute(func(c *gin.Context) {

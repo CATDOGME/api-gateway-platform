@@ -196,3 +196,9 @@ type AuditEventDTO struct {
 
 	At time.Time `json:"at"`
 }
+
+type HealthResponse struct {
+	Time    string            `json:"time"`
+	Status  string            `json:"status"`
+	Details map[string]string `json:"details,omitempty"`
+}

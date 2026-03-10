@@ -1,74 +1,72 @@
 package service
 
-import "context"
+import (
+	"context"
+	"net/http"
+	"strings"
+	"time"
 
-type QuotaInput struct {
-	TenantID int64
-	KeyID    int64
-	RouteID  int64
-	Window   string // daily/hourly
-	Cost     int64  // 通常=1
+	"api-gateway-platform/internal/cache"
+	"api-gateway-platform/internal/repo"
+
+	"go.uber.org/zap"
+)
+
+type QuotaService struct {
+	routes RouteLookupService
+	keys   repo.KeyRepository
+	keyc   *cache.APIKeyCache
+	quota  *cache.QuotaWindow
+	lg     *zap.Logger
 }
 
-type QuotaResult struct {
-	Allowed      bool
-	Remaining    int64
-	ResetAfterMS int64
-}
-
-type QuotaService interface {
-	Consume(ctx context.Context, in QuotaInput) (bool, *QuotaResult, error)
-}
-
-// QuotaWindow：适配 internal/cache 的 Lua quota（避免硬依赖）。
-type QuotaWindow interface {
-	Consume(ctx context.Context, tenantID, routeID, keyID int64, window string, limit int64, count int64) (allowed bool, remaining int64, resetAfterMS int64, err error)
-}
-
-type DefaultQuotaService struct {
-	quota QuotaWindow
-
-	defaultDaily int64
-	window       string
-	degradeOpen  bool
-}
-
-func NewQuotaService(quota QuotaWindow, defaultDaily int64, window string, degradeOpen bool) *DefaultQuotaService {
-	if defaultDaily <= 0 {
-		defaultDaily = 100000
-	}
-	if window == "" {
-		window = "daily"
-	}
-	return &DefaultQuotaService{
-		quota:        quota,
-		defaultDaily: defaultDaily,
-		window:       window,
-		degradeOpen:  degradeOpen,
+func NewQuotaService(
+	routes RouteLookupService,
+	keys repo.KeyRepository,
+	keyCache *cache.APIKeyCache,
+	quota *cache.QuotaWindow,
+	lg *zap.Logger,
+) *QuotaService {
+	return &QuotaService{
+		routes: routes,
+		keys:   keys,
+		keyc:   keyCache,
+		quota:  quota,
+		lg:     loggerOrNop(lg),
 	}
 }
 
-func (s *DefaultQuotaService) Consume(ctx context.Context, in QuotaInput) (bool, *QuotaResult, error) {
-	if s == nil || s.quota == nil {
-		return true, &QuotaResult{Allowed: true}, nil
+// Consume implements middleware.QuotaService.
+func (s *QuotaService) Consume(ctx context.Context, tenantID int64, apiKey string, routeID int64) (bool, int64, time.Duration, error) {
+	if s == nil || s.routes == nil || s.keys == nil || s.quota == nil {
+		return false, 0, 0, newSvcError(http.StatusServiceUnavailable, "quota_unavailable", "quota dependency unavailable", nil)
+	}
+	if tenantID <= 0 || routeID <= 0 {
+		return false, 0, 0, newSvcError(http.StatusBadRequest, "bad_request", "invalid quota args", nil)
 	}
 
-	win := in.Window
-	if win == "" {
-		win = s.window
-	}
-
-	allowed, remaining, resetAfterMS, err := s.quota.Consume(ctx, in.TenantID, in.RouteID, in.KeyID, win, s.defaultDaily, in.Cost)
+	r, err := s.routes.GetByID(ctx, routeID)
 	if err != nil {
-		if s.degradeOpen {
-			return true, &QuotaResult{Allowed: true}, nil
-		}
-		return false, nil, err
+		return false, 0, 0, err
+	}
+	if r == nil || !r.Enabled {
+		return false, 0, 0, newSvcError(http.StatusNotFound, "route_not_found", "route not found", nil)
 	}
 
-	return allowed, &QuotaResult{
-		Allowed:      allowed,
-		Remaining:    remaining,
-		ResetAfterMS: resetAfterMS,
-	}, nil
+	// 未配置 quota => 放行
+	if r.QuotaWindow == nil || r.DailyQuota == nil || strings.TrimSpace(*r.QuotaWindow) == "" || *r.DailyQuota <= 0 {
+		return true, -1, 0, nil
+	}
+
+	keyID, _, err := resolveKeyFromRaw(ctx, apiKey, s.keys, s.keyc)
+	if err != nil {
+		return false, 0, 0, err
+	}
+
+	allowed, remaining, resetAfterMS, err := s.quota.Consume(ctx, tenantID, routeID, keyID, *r.QuotaWindow, *r.DailyQuota, 1)
+	if err != nil {
+		return false, 0, 0, newSvcError(http.StatusServiceUnavailable, "quota_unavailable", "quota lua failed", err)
+	}
+
+	return allowed, remaining, time.Duration(resetAfterMS) * time.Millisecond, nil
 }

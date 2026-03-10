@@ -24,6 +24,7 @@ func main() {
 	mysqlCfg := config.MySQLConfig{}
 	redisCfg := config.RedisConfig{}
 	obsCfg := config.ObservabilityConfig{}
+	adminCfg := config.AdminConfig{}
 
 	deps, err := bootstrap.BuildCommonDeps(ctx, loggerCfg, mysqlCfg, redisCfg, obsCfg)
 	if err != nil {
@@ -33,9 +34,9 @@ func main() {
 		_ = deps.Close(context.Background())
 	}()
 
-	depsWithCfg := &bootstrap.DepsWithConfig{
+	depsWithCfg := &bootstrap.DepsWithConfig[config.AdminConfig]{
 		Deps: deps,
-		Cfg:  nil,
+		Cfg:  &adminCfg,
 	}
 
 	// 管理面 Gin Engine（/healthz /readyz /metrics + admin API）

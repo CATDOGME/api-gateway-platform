@@ -1,6 +1,7 @@
 package service
 
 import (
+	"api-gateway-platform/internal/config"
 	"context"
 	"errors"
 	"fmt"
@@ -30,14 +31,14 @@ type PublishResult struct {
 type PublishService struct {
 	policySvc     PolicySnapshotPublisher
 	policyVerRepo repo.PolicyVersionRepository
-	deps          *bootstrap.DepsWithConfig
+	deps          *bootstrap.DepsWithConfig[config.AdminConfig]
 	lg            *zap.Logger
 }
 
 func NewPublishService(
 	policySvc PolicySnapshotPublisher,
 	policyVerRepo repo.PolicyVersionRepository,
-	deps *bootstrap.DepsWithConfig,
+	deps *bootstrap.DepsWithConfig[config.AdminConfig],
 ) *PublishService {
 	lg := zap.NewNop()
 	if deps != nil && deps.Logger != nil {
@@ -107,4 +108,21 @@ func (s *PublishService) Publish(ctx context.Context, req PublishRequest) (*Publ
 		CreatedAt:  now,
 		Raw:        raw,
 	}, nil
+}
+
+func (s *PublishService) ListVersions(ctx context.Context, tenantID int64, limit, offset int) ([]repo.PolicyVersion, error) {
+	if s == nil || s.policyVerRepo == nil {
+		return nil, fmt.Errorf("publish service not configured")
+	}
+	if tenantID <= 0 {
+		return nil, repo.ErrInvalidArgument
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+	if offset < 0 {
+		offset = 0
+	}
+
+	return s.policyVerRepo.List(ctx, tenantID, limit, offset)
 }

@@ -2,8 +2,6 @@ package service
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -34,11 +32,12 @@ type UpsertACLInput struct {
 // ============= service =============
 
 type PolicyService struct {
-	policyRepo repo.PolicyRepository
-	aclRepo    repo.ACLRepository
-	tenantRepo repo.TenantRepository
-	keyRepo    repo.KeyRepository
-	routeRepo  repo.RouteRepository
+	policyRepo      repo.PolicyRepository
+	aclRepo         repo.ACLRepository
+	tenantRepo      repo.TenantRepository
+	keyRepo         repo.KeyRepository
+	routeRepo       repo.RouteRepository
+	featureFlagRepo repo.FeatureFlagRepository
 }
 
 func NewPolicyService(
@@ -47,17 +46,23 @@ func NewPolicyService(
 	tenantRepo repo.TenantRepository,
 	keyRepo repo.KeyRepository,
 	routeRepo repo.RouteRepository,
+	featureFlagRepo repo.FeatureFlagRepository,
 ) *PolicyService {
 	return &PolicyService{
-		policyRepo: policyRepo,
-		aclRepo:    aclRepo,
-		tenantRepo: tenantRepo,
-		keyRepo:    keyRepo,
-		routeRepo:  routeRepo,
+		policyRepo:      policyRepo,
+		aclRepo:         aclRepo,
+		tenantRepo:      tenantRepo,
+		keyRepo:         keyRepo,
+		routeRepo:       routeRepo,
+		featureFlagRepo: featureFlagRepo,
 	}
 }
 
-// UpsertACL：批量 upsert（幂等、last-write-wins），acl_repo 里会 version+1
+// UpsertACL：批量 upsert。
+// 说明：
+// 1. 先做输入去重，避免同一批里重复 method+path 导致 version 多次递增。
+// 2. last-write-wins：同一批内若重复，最后一条覆盖前面。
+// 3. 这里仍然不是 DB 事务性的“全成全败”；若你后面想强一致，再把 repo 层改成显式事务。
 func (s *PolicyService) UpsertACL(ctx context.Context, in UpsertACLInput) error {
 	if s == nil || s.aclRepo == nil || s.tenantRepo == nil {
 		return fmt.Errorf("policy service not configured")
@@ -71,8 +76,11 @@ func (s *PolicyService) UpsertACL(ctx context.Context, in UpsertACLInput) error 
 		return err
 	}
 
-	// key 存在性 + tenant 归属校验（推荐）
-	if in.KeyID > 0 && s.keyRepo != nil {
+	// key 存在性 + tenant 归属校验
+	if in.KeyID > 0 {
+		if s.keyRepo == nil {
+			return fmt.Errorf("policy service not configured: keyRepo is nil")
+		}
 		k, err := s.keyRepo.Get(ctx, in.KeyID)
 		if err != nil {
 			return err
@@ -82,23 +90,47 @@ func (s *PolicyService) UpsertACL(ctx context.Context, in UpsertACLInput) error 
 		}
 	}
 
+	// 去重：同一批内 method+path 重复时，最后一条覆盖前面
+	type dedupItem struct {
+		method string
+		path   string
+		allow  bool
+	}
+	dedup := make(map[string]dedupItem, len(in.Rules))
+	order := make([]string, 0, len(in.Rules))
+
 	for _, rr := range in.Rules {
 		method := strings.ToUpper(strings.TrimSpace(rr.Method))
 		path := strings.TrimSpace(rr.Path)
 		if method == "" || path == "" {
 			return repo.ErrInvalidArgument
 		}
+
+		k := method + "\x00" + path
+		if _, ok := dedup[k]; !ok {
+			order = append(order, k)
+		}
+		dedup[k] = dedupItem{
+			method: method,
+			path:   path,
+			allow:  rr.Allow,
+		}
+	}
+
+	for _, k := range order {
+		item := dedup[k]
 		_, err := s.aclRepo.Upsert(ctx, &repo.ACLRule{
 			TenantID: in.TenantID,
 			KeyID:    in.KeyID,
-			Method:   method,
-			Path:     path,
-			Allow:    rr.Allow,
+			Method:   item.method,
+			Path:     item.path,
+			Allow:    item.allow,
 		})
 		if err != nil {
 			return err
 		}
 	}
+
 	return nil
 }
 
@@ -109,10 +141,11 @@ func (s *PolicyService) ListACL(ctx context.Context, tenantID int64, keyID int64
 	if tenantID <= 0 || keyID < 0 {
 		return nil, repo.ErrInvalidArgument
 	}
+
 	if keyID == 0 {
 		return s.aclRepo.ListByTenant(ctx, tenantID, limit, offset)
 	}
-	// 可选：校验 key 属于 tenant
+
 	if s.keyRepo != nil {
 		k, err := s.keyRepo.Get(ctx, keyID)
 		if err != nil {
@@ -122,12 +155,19 @@ func (s *PolicyService) ListACL(ctx context.Context, tenantID int64, keyID int64
 			return nil, repo.ErrInvalidArgument
 		}
 	}
+
 	return s.aclRepo.ListByKey(ctx, keyID, limit, offset)
 }
 
 // PublishAndGetSnapshot：全量构建 -> 写 policy_snapshots -> 返回 raw + hash
 func (s *PolicyService) PublishAndGetSnapshot(ctx context.Context, tenantID int64, version int64) (int64, []byte, string, error) {
-	if s == nil || s.policyRepo == nil || s.tenantRepo == nil || s.keyRepo == nil || s.routeRepo == nil || s.aclRepo == nil {
+	if s == nil ||
+		s.policyRepo == nil ||
+		s.tenantRepo == nil ||
+		s.keyRepo == nil ||
+		s.routeRepo == nil ||
+		s.aclRepo == nil ||
+		s.featureFlagRepo == nil {
 		return 0, nil, "", fmt.Errorf("policy service not configured")
 	}
 	if tenantID <= 0 || version <= 0 {
@@ -139,45 +179,53 @@ func (s *PolicyService) PublishAndGetSnapshot(ctx context.Context, tenantID int6
 		return 0, nil, "", err
 	}
 
-	// 1) keys（分页拉齐 + 只取快照需要字段）
+	// 1) keys
 	keys, err := s.listAllKeys(ctx, tenantID)
 	if err != nil {
 		return 0, nil, "", err
 	}
 
-	// 2) routes（分页拉齐）
+	// 2) routes
 	routes, err := s.listAllRoutes(ctx, tenantID)
 	if err != nil {
 		return 0, nil, "", err
 	}
 
-	// 3) ACL（一次拉齐 + 分桶）
+	// 3) ACL
 	tenantACL, keyACL, err := s.listAndBucketACL(ctx, tenantID)
 	if err != nil {
 		return 0, nil, "", err
 	}
 
-	// 4) 组装 snapshot（顺序稳定：便于 hash & diff）
+	// 4) feature flags
+	flags, err := s.listAllFeatureFlags(ctx, tenantID)
+	if err != nil {
+		return 0, nil, "", err
+	}
+
+	// 5) 组装 snapshot（顺序稳定：便于 diff/hash）
 	publishedAt := time.Now().UTC()
 
 	type snapshot struct {
-		TenantID    int64                       `json:"tenant_id"`
-		Version     int64                       `json:"version"`
-		PublishedAt time.Time                   `json:"published_at"`
-		Keys        []SnapshotKey               `json:"keys"`
-		Routes      []SnapshotRoute             `json:"routes"`
-		TenantACL   []SnapshotACLRule           `json:"tenant_acl"`
-		KeyACL      map[int64][]SnapshotACLRule `json:"key_acl"`
+		TenantID     int64                       `json:"tenant_id"`
+		Version      int64                       `json:"version"`
+		PublishedAt  time.Time                   `json:"published_at"`
+		Keys         []SnapshotKey               `json:"keys"`
+		Routes       []SnapshotRoute             `json:"routes"`
+		TenantACL    []SnapshotACLRule           `json:"tenant_acl"`
+		KeyACL       map[int64][]SnapshotACLRule `json:"key_acl"`
+		FeatureFlags []SnapshotFeatureFlag       `json:"feature_flags"`
 	}
 
 	ss := snapshot{
-		TenantID:    tenantID,
-		Version:     version,
-		PublishedAt: publishedAt,
-		Keys:        keys,
-		Routes:      routes,
-		TenantACL:   tenantACL,
-		KeyACL:      keyACL,
+		TenantID:     tenantID,
+		Version:      version,
+		PublishedAt:  publishedAt,
+		Keys:         keys,
+		Routes:       routes,
+		TenantACL:    tenantACL,
+		KeyACL:       keyACL,
+		FeatureFlags: flags,
 	}
 
 	raw, err := json.Marshal(ss)
@@ -185,15 +233,19 @@ func (s *PolicyService) PublishAndGetSnapshot(ctx context.Context, tenantID int6
 		return 0, nil, "", fmt.Errorf("marshal snapshot: %w", err)
 	}
 
-	sum := sha256.Sum256(raw)
-	blobHash := hex.EncodeToString(sum[:])
-
-	// 5) 写 MySQL 快照
+	// 6) 写 MySQL 快照
 	snapID, err := s.policyRepo.SaveSnapshot(ctx, tenantID, version, string(raw))
 	if err != nil {
 		return 0, nil, "", err
 	}
-	return snapID, raw, blobHash, nil
+
+	// 7) 直接读回 repo 已计算好的 blob_hash，避免 service 重复算 hash
+	pol, err := s.policyRepo.GetByVersion(ctx, tenantID, version)
+	if err != nil {
+		return 0, nil, "", err
+	}
+
+	return snapID, raw, pol.BlobHash, nil
 }
 
 // ============= snapshot types =============
@@ -221,11 +273,18 @@ type SnapshotKey struct {
 }
 
 type SnapshotRoute struct {
-	ID       int64           `json:"id"`
-	TenantID int64           `json:"tenant_id"`
-	Method   string          `json:"method"`
-	Path     string          `json:"path"`
-	Upstream string          `json:"upstream"`
+	ID       int64  `json:"id"`
+	TenantID int64  `json:"tenant_id"`
+	Name     string `json:"name"`
+	Method   string `json:"method"`
+	Path     string `json:"path"`
+	Upstream string `json:"upstream"`
+
+	QuotaWindow *string `json:"quota_window,omitempty"`
+	DailyQuota  *int64  `json:"daily_quota,omitempty"`
+	QPS         *int    `json:"qps,omitempty"`
+	Burst       *int    `json:"burst,omitempty"`
+
 	Enabled  bool            `json:"enabled"`
 	MetaJSON json.RawMessage `json:"meta_json,omitempty"`
 
@@ -244,6 +303,16 @@ type SnapshotACLRule struct {
 
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
+}
+
+type SnapshotFeatureFlag struct {
+	ID        int64           `json:"id"`
+	TenantID  int64           `json:"tenant_id"`
+	Key       string          `json:"key"`
+	Enabled   bool            `json:"enabled"`
+	RulesJSON json.RawMessage `json:"rules_json,omitempty"`
+	CreatedAt time.Time       `json:"created_at"`
+	UpdatedAt time.Time       `json:"updated_at"`
 }
 
 // ============= helpers =============
@@ -315,16 +384,22 @@ func (s *PolicyService) listAllRoutes(ctx context.Context, tenantID int64) ([]Sn
 			if strings.TrimSpace(r.MetaJSON) != "" {
 				meta = json.RawMessage([]byte(r.MetaJSON))
 			}
+
 			out = append(out, SnapshotRoute{
-				ID:        r.ID,
-				TenantID:  r.TenantID,
-				Method:    r.Method,
-				Path:      r.Path,
-				Upstream:  r.Upstream,
-				Enabled:   r.Enabled,
-				MetaJSON:  meta,
-				CreatedAt: r.CreatedAt,
-				UpdatedAt: r.UpdatedAt,
+				ID:          r.ID,
+				TenantID:    r.TenantID,
+				Name:        r.Name,
+				Method:      r.Method,
+				Path:        r.PathPrefix,
+				Upstream:    r.UpstreamURL,
+				QuotaWindow: r.QuotaWindow,
+				DailyQuota:  r.DailyQuota,
+				QPS:         r.QPS,
+				Burst:       r.Burst,
+				Enabled:     r.Enabled,
+				MetaJSON:    meta,
+				CreatedAt:   r.CreatedAt,
+				UpdatedAt:   r.UpdatedAt,
 			})
 		}
 
@@ -338,8 +413,12 @@ func (s *PolicyService) listAllRoutes(ctx context.Context, tenantID int64) ([]Sn
 		if out[i].Method != out[j].Method {
 			return out[i].Method < out[j].Method
 		}
-		return out[i].Path < out[j].Path
+		if out[i].Path != out[j].Path {
+			return out[i].Path < out[j].Path
+		}
+		return out[i].ID < out[j].ID
 	})
+
 	return out, nil
 }
 
@@ -353,11 +432,11 @@ func (s *PolicyService) listAndBucketACL(ctx context.Context, tenantID int64) ([
 	for {
 		rules, err := s.aclRepo.ListAllByTenant(ctx, tenantID, pageSize, offset)
 		if err != nil {
-			return nil, nil, fmt.Errorf("list all acl tenant: %w", err)
+			return nil, nil, fmt.Errorf("list all acl: %w", err)
 		}
 
 		for _, r := range rules {
-			rr := SnapshotACLRule{
+			item := SnapshotACLRule{
 				ID:        r.ID,
 				TenantID:  r.TenantID,
 				KeyID:     r.KeyID,
@@ -368,10 +447,11 @@ func (s *PolicyService) listAndBucketACL(ctx context.Context, tenantID int64) ([
 				CreatedAt: r.CreatedAt,
 				UpdatedAt: r.UpdatedAt,
 			}
+
 			if r.KeyID == 0 {
-				tenantACL = append(tenantACL, rr)
+				tenantACL = append(tenantACL, item)
 			} else {
-				keyACL[r.KeyID] = append(keyACL[r.KeyID], rr)
+				keyACL[r.KeyID] = append(keyACL[r.KeyID], item)
 			}
 		}
 
@@ -385,16 +465,72 @@ func (s *PolicyService) listAndBucketACL(ctx context.Context, tenantID int64) ([
 		if tenantACL[i].Method != tenantACL[j].Method {
 			return tenantACL[i].Method < tenantACL[j].Method
 		}
-		return tenantACL[i].Path < tenantACL[j].Path
+		if tenantACL[i].Path != tenantACL[j].Path {
+			return tenantACL[i].Path < tenantACL[j].Path
+		}
+		return tenantACL[i].ID < tenantACL[j].ID
 	})
-	for k := range keyACL {
-		sort.Slice(keyACL[k], func(i, j int) bool {
-			if keyACL[k][i].Method != keyACL[k][j].Method {
-				return keyACL[k][i].Method < keyACL[k][j].Method
+
+	for keyID := range keyACL {
+		sort.Slice(keyACL[keyID], func(i, j int) bool {
+			if keyACL[keyID][i].Method != keyACL[keyID][j].Method {
+				return keyACL[keyID][i].Method < keyACL[keyID][j].Method
 			}
-			return keyACL[k][i].Path < keyACL[k][j].Path
+			if keyACL[keyID][i].Path != keyACL[keyID][j].Path {
+				return keyACL[keyID][i].Path < keyACL[keyID][j].Path
+			}
+			return keyACL[keyID][i].ID < keyACL[keyID][j].ID
 		})
 	}
 
 	return tenantACL, keyACL, nil
+}
+
+func (s *PolicyService) listAllFeatureFlags(ctx context.Context, tenantID int64) ([]SnapshotFeatureFlag, error) {
+	const pageSize = 200
+
+	out := make([]SnapshotFeatureFlag, 0, 64)
+	offset := 0
+
+	for {
+		flags, total, err := s.featureFlagRepo.List(ctx, repo.FeatureFlagListQuery{
+			TenantID: tenantID,
+			Limit:    pageSize,
+			Offset:   offset,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("list feature flags: %w", err)
+		}
+
+		for _, f := range flags {
+			var rules json.RawMessage
+			if strings.TrimSpace(f.RulesJSON) != "" {
+				rules = json.RawMessage([]byte(f.RulesJSON))
+			}
+
+			out = append(out, SnapshotFeatureFlag{
+				ID:        f.ID,
+				TenantID:  f.TenantID,
+				Key:       f.Key,
+				Enabled:   f.Enabled,
+				RulesJSON: rules,
+				CreatedAt: f.CreatedAt,
+				UpdatedAt: f.UpdatedAt,
+			})
+		}
+
+		offset += len(flags)
+		if len(flags) == 0 || int64(offset) >= total || len(flags) < pageSize {
+			break
+		}
+	}
+
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Key != out[j].Key {
+			return out[i].Key < out[j].Key
+		}
+		return out[i].ID < out[j].ID
+	})
+
+	return out, nil
 }

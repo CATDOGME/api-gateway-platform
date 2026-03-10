@@ -4,7 +4,7 @@
 -- ARGV[2] = window ("daily" | "hourly")
 -- ARGV[3] = limit
 -- ARGV[4] = count (consume)
--- ARGV[5] = ttl_ms (state ttl, safety)
+-- ARGV[5] = ttl_ms (fallback safety ttl)
 
 local key = KEYS[1]
 local now_ms = tonumber(ARGV[1])
@@ -13,16 +13,61 @@ local limit = tonumber(ARGV[3])
 local cost = tonumber(ARGV[4])
 local ttl_ms = tonumber(ARGV[5])
 
+if now_ms == nil or limit == nil or cost == nil or ttl_ms == nil then
+  return redis.error_reply("invalid arguments")
+end
+if limit <= 0 or cost <= 0 or ttl_ms <= 0 then
+  return redis.error_reply("invalid numeric arguments")
+end
+
+local function floor(n)
+  return math.floor(n)
+end
+
+local function compute_reset_after_ms(now_ms, window_name, fallback_ttl_ms)
+  local now_sec = floor(now_ms / 1000)
+  local sec_in_day = 86400
+
+  if window_name == "hourly" then
+    local next_hour_sec = (floor(now_sec / 3600) + 1) * 3600
+    local remain_sec = next_hour_sec - now_sec
+    if remain_sec <= 0 then
+      remain_sec = 1
+    end
+    return remain_sec * 1000
+  end
+
+  if window_name == "daily" then
+    local next_day_sec = (floor(now_sec / sec_in_day) + 1) * sec_in_day
+    local remain_sec = next_day_sec - now_sec
+    if remain_sec <= 0 then
+      remain_sec = 1
+    end
+    return remain_sec * 1000
+  end
+
+  -- 未识别窗口时回退到上层传入的 ttl
+  return fallback_ttl_ms
+end
+
+local reset_after = compute_reset_after_ms(now_ms, window, ttl_ms)
+local px = reset_after
+if px <= 0 then
+  px = ttl_ms
+end
+
 local current = redis.call("GET", key)
 if current == false then
   current = 0
 else
   current = tonumber(current)
+  if current == nil then
+    current = 0
+  end
 end
 
 local allowed = 0
 local remaining = 0
-local reset_after = 0
 
 if (current + cost) <= limit then
   allowed = 1
@@ -33,10 +78,6 @@ else
   remaining = 0
 end
 
--- 简化版 reset_after：由上层决定窗口 reset 逻辑；这里先用 ttl_ms 作为近似。
--- 后期你可以把“窗口对齐到自然日/整点”的精确重置时间放到 Lua 里算。
-reset_after = ttl_ms
-
-redis.call("SET", key, current, "PX", ttl_ms)
+redis.call("SET", key, current, "PX", px)
 
 return { allowed, remaining, reset_after }

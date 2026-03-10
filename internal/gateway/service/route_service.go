@@ -3,50 +3,78 @@ package service
 import (
 	"context"
 	"errors"
+	"net/http"
+
+	"api-gateway-platform/internal/repo"
+
+	"go.uber.org/zap"
 )
 
-// RouteMatchInput：路由匹配输入（后续可扩展 host/sni/tenant/canary 等）。
-type RouteMatchInput struct {
-	Method    string
-	Path      string
-	Host      string
-	Headers   map[string][]string
-	Auth      *AuthResult
-	RequestID string
+type RouteService struct {
+	routes repo.RouteRepository
+	lg     *zap.Logger
 }
 
-// RouteMatchResult：匹配结果（最小字段集）。
-type RouteMatchResult struct {
-	RouteID  int64
-	Upstream string // "http://127.0.0.1:18080"
-	// 配额窗口（daily/hourly）
-	QuotaWindow string
-}
-
-type RouteService interface {
-	Match(ctx context.Context, in RouteMatchInput) (*RouteMatchResult, error)
-}
-
-// RouteMatcher：你现在的 impl.NewTableMatcherFromConfig(...) 可以适配这个接口。
-// 不需要硬依赖 impl 包。
-type RouteMatcher interface {
-	Match(ctx context.Context, in RouteMatchInput) (*RouteMatchResult, error)
-}
-
-type DefaultRouteService struct {
-	m RouteMatcher
-}
-
-func NewRouteService(m RouteMatcher) *DefaultRouteService {
-	return &DefaultRouteService{m: m}
-}
-
-func (s *DefaultRouteService) Match(ctx context.Context, in RouteMatchInput) (*RouteMatchResult, error) {
-	if s == nil || s.m == nil {
-		return nil, errors.New("route matcher not configured")
+func NewRouteService(routes repo.RouteRepository, lg *zap.Logger) *RouteService {
+	return &RouteService{
+		routes: routes,
+		lg:     loggerOrNop(lg),
 	}
-	if in.Path == "" {
-		return nil, errors.New("empty path")
+}
+
+func (s *RouteService) GetByID(ctx context.Context, routeID int64) (*repo.Route, error) {
+	if s == nil || s.routes == nil {
+		return nil, newSvcError(http.StatusServiceUnavailable, "route_unavailable", "route dependency unavailable", nil)
 	}
-	return s.m.Match(ctx, in)
+	if routeID <= 0 {
+		return nil, newSvcError(http.StatusBadRequest, "bad_request", "invalid route id", nil)
+	}
+
+	r, err := s.routes.Get(ctx, routeID)
+	if err != nil {
+		if errors.Is(err, repo.ErrNotFound) {
+			return nil, newSvcError(http.StatusNotFound, "route_not_found", "route not found", err)
+		}
+		return nil, newSvcError(http.StatusServiceUnavailable, "route_unavailable", "route lookup failed", err)
+	}
+	if r == nil || !r.Enabled {
+		return nil, newSvcError(http.StatusNotFound, "route_not_found", "route not found", nil)
+	}
+	return r, nil
+}
+
+// Match：按 tenant + method + path 做最长前缀匹配。
+func (s *RouteService) Match(ctx context.Context, tenantID int64, method, path string) (*repo.Route, error) {
+	if s == nil || s.routes == nil {
+		return nil, newSvcError(http.StatusServiceUnavailable, "route_unavailable", "route dependency unavailable", nil)
+	}
+	if tenantID <= 0 {
+		return nil, newSvcError(http.StatusBadRequest, "bad_request", "invalid tenant id", nil)
+	}
+
+	method = normalizeMethod(method)
+	path = normalizePath(path)
+
+	enabled := true
+	q := repo.RouteListQuery{
+		TenantID: tenantID,
+		Method:   &method,
+		Enabled:  &enabled,
+		Limit:    500,
+		Offset:   0,
+	}
+
+	routes, _, err := s.routes.List(ctx, q)
+	if err != nil {
+		return nil, newSvcError(http.StatusServiceUnavailable, "route_unavailable", "route list failed", err)
+	}
+
+	best := chooseLongestPrefix(path, routes)
+	if best == nil {
+		return nil, newSvcError(http.StatusNotFound, "route_not_found", "route not found", nil)
+	}
+	if !best.Enabled {
+		return nil, newSvcError(http.StatusNotFound, "route_not_found", "route not found", nil)
+	}
+	return best, nil
 }
